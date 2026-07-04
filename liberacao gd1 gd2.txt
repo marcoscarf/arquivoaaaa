@@ -1,0 +1,5059 @@
+o mesmo para esse 
+
+#C:\MMGD\scripts\18_ApiLiberacao\GD1\01_ercho_liberacao.py
+import warnings
+import os
+import re
+import getpass
+import win32com.client as w32
+import pandas as pd
+from sqlalchemy import create_engine, text
+from datetime import datetime, timedelta
+from colorama import init
+from dotenv import load_dotenv
+import time  # MODIFICAÇÃO: já usava datetime/timedelta, mas faltava time para wait_ready()
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+class SAPAutomation:
+    def __init__(self, host, user, port, password, database):
+        self.hana_conn = create_engine(f'hana://{user}:{password}@{host}:{port}/{database}')
+        self.session = self.sap_connect()
+
+        # Fixos solicitados para o log MMGD_ATUALIZACAO
+        self.nome_log = "MMGD_LIBERACAO_ERCHO_GD1"
+        self.rpa_log = "04_liberacoes_ercho.py"
+
+        # NOVO: identifica matrículas separadas (Remota e SAP)
+        self.matricula_remota = self.obter_matricula_remota()
+        self.matricula_sap = self.obter_matricula_sap()
+
+    # ==========================================================
+    # MODIFICAÇÃO (1): sap_connect agora usa SAP_CONNECTION_INDEX / SAP_SESSION_INDEX
+    # enviados pelo executor paralelo + espera a sessão ficar pronta
+    # ==========================================================
+    def sap_connect(self):
+        SapGuiAuto = w32.GetObject("SAPGUI")
+        application = SapGuiAuto.GetScriptingEngine  # propriedade
+
+        conn_i = int(os.getenv("SAP_CONNECTION_INDEX", "0"))
+        sess_i = int(os.getenv("SAP_SESSION_INDEX", "0"))
+
+        connection = application.Children(conn_i)
+        session = connection.Children(sess_i)
+
+        # Espera a sessão ficar pronta para evitar COM error
+        end = time.time() + 30
+        while time.time() < end:
+            try:
+                if not session.Busy:
+                    # toque leve para validar que wnd[0] responde
+                    session.findById("wnd[0]").Text
+                    return session
+            except Exception:
+                pass
+            time.sleep(0.2)
+
+        return session
+
+    # ==========================================================
+    # MODIFICAÇÃO (2): helper para aguardar SAP "pronto"
+    # Evita: (-2147483638, 'The data necessary to complete this operation is not yet available.')
+    # ==========================================================
+    def wait_ready(self, timeout=60):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                if not self.session.Busy:
+                    self.session.findById("wnd[0]").Text
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.2)
+        return False
+
+    # =========================
+    # IDENTIFICAÇÃO DO EXECUTOR (REMOTO/VDI + SAP)
+    # =========================
+    def obter_usuario_windows(self) -> str:
+        """
+        Retorna o usuário do Windows no ambiente remoto (Benep/Citrix/VDI).
+        Tenta múltiplas formas para ser resiliente.
+        """
+        try:
+            return os.getlogin()
+        except Exception:
+            pass
+
+        try:
+            return getpass.getuser()
+        except Exception:
+            pass
+
+        return os.environ.get("USERNAME") or os.environ.get("USER") or "DESCONHECIDO"
+
+    def obter_usuario_sap(self) -> str:
+        """
+        Retorna o usuário logado no SAP (se disponível via SAP GUI Scripting).
+        """
+        try:
+            return getattr(self.session.Info, "User", None) or "DESCONHECIDO"
+        except Exception:
+            return "DESCONHECIDO"
+
+    def extrair_matricula_com_iniciais(self, texto: str) -> str:
+        """
+        Extrai matrícula preservando iniciais/prefixo (letras) e colocando em MAIÚSCULO.
+        """
+        if not texto:
+            return None
+
+        s = str(texto).strip()
+
+        # 1) Letras + separador opcional + dígitos
+        m = re.search(r'([A-Za-z]{1,10})[\._\-\s]*([0-9]{4,12})', s)
+        if m:
+            return (m.group(1) + m.group(2)).upper()
+
+        # 2) Apenas dígitos
+        m = re.search(r'([0-9]{4,12})', s)
+        if m:
+            return m.group(1)
+
+        # 3) Fallback final
+        return s.upper()
+
+    def obter_matricula_remota(self) -> str:
+        """
+        Matrícula do ambiente remoto/Windows.
+        Prioriza variável de ambiente MATRICULA_REMOTA, se existir;
+        caso contrário, tenta extrair do username do Windows.
+        """
+        matricula_env = os.environ.get("MATRICULA_REMOTA")
+        if matricula_env and str(matricula_env).strip():
+            return self.extrair_matricula_com_iniciais(str(matricula_env).strip())
+
+        user_win = self.obter_usuario_windows()
+        return self.extrair_matricula_com_iniciais(user_win)
+
+    def obter_matricula_sap(self) -> str:
+        """
+        Matrícula do SAP.
+        Prioriza variável de ambiente MATRICULA_SAP, se existir;
+        caso contrário, tenta extrair do session.Info.User.
+        """
+        matricula_env = os.environ.get("MATRICULA_SAP")
+        if matricula_env and str(matricula_env).strip():
+            return self.extrair_matricula_com_iniciais(str(matricula_env).strip())
+
+        user_sap = self.obter_usuario_sap()
+        return self.extrair_matricula_com_iniciais(user_sap)
+
+    # =========================
+    # LOG MMGD_ATUALIZACAO
+    # =========================
+    def registrar_atualizacao(self, status: str, detalhe: str = None):
+        """
+        Registra execução na tabela CLB356379.MMGD_ATUALIZACAO
+        com NOME = MMGD_LIBERACAO_ERCHO_GD1 e RPA = 04_liberacoes_ercho.py
+
+        Colunas atuais da tabela:
+        (NOME, DATA, HORA, RPA, STATUS, MATRICULA_REMOTA, MATRICULA_SAP)
+        """
+        try:
+            agora = datetime.now()
+            data_str = agora.strftime("%Y-%m-%d")
+            hora_str = agora.strftime("%H:%M:%S")
+
+            # Status padrão: SUCESSO / ERRO
+            status_final = status if status else "ERRO"
+
+            if detalhe:
+                # Limita detalhe para não estourar VARCHAR(255)
+                detalhe = str(detalhe)
+                if len(detalhe) > 180:
+                    detalhe = detalhe[:180] + "..."
+
+                status_final = f"{status_final} - {detalhe}"
+
+                # Garante não exceder 255
+                if len(status_final) > 255:
+                    status_final = status_final[:255]
+
+            query = text("""
+                INSERT INTO CLB356379.MMGD_ATUALIZACAO
+                    (NOME, DATA, HORA, RPA, STATUS, MATRICULA_REMOTA, MATRICULA_SAP)
+                VALUES
+                    (:nome, :data, :hora, :rpa, :status, :matricula_remota, :matricula_sap)
+            """)
+
+            with self.hana_conn.begin() as conn:
+                conn.execute(query, {
+                    "nome": self.nome_log,
+                    "data": data_str,
+                    "hora": hora_str,
+                    "rpa": self.rpa_log,
+                    "status": status_final,
+                    "matricula_remota": self.matricula_remota,
+                    "matricula_sap": self.matricula_sap
+                })
+
+            self.print_message(
+                f"[INFO] Atualização registrada em MMGD_ATUALIZACAO: "
+                f"NOME={self.nome_log} | RPA={self.rpa_log} | "
+                f"MATRICULA_REMOTA={self.matricula_remota} | MATRICULA_SAP={self.matricula_sap} | "
+                f"STATUS={status_final}",
+                "blue"
+            )
+        except Exception as e:
+            self.print_message(f"[AVISO] Falha ao registrar MMGD_ATUALIZACAO: {e}", "yellow")
+
+    def delete_hana_table(self):
+        """
+        Remove registros da última data encontrada (DATA_LIBERACAO)
+        """
+        try:
+            with self.hana_conn.connect() as conn:
+                select_query = """
+                    SELECT MAX(DATA_LIBERACAO) AS MAX_DATE
+                    FROM CLB356379.MMGD_LIBERACAO_ERCHO_GD1
+                """
+                result = conn.execute(text(select_query)).fetchone()
+                most_recent_date = result[0]
+
+                if most_recent_date:
+                    formatted_date = (
+                        most_recent_date.strftime('%Y-%m-%d')
+                        if hasattr(most_recent_date, 'strftime')
+                        else str(most_recent_date)
+                    )
+                    self.print_message(f"[INFO] Data mais recente encontrada: {formatted_date}", "blue")
+
+                    delete_query = f"""
+                        DELETE FROM CLB356379.MMGD_LIBERACAO_ERCHO_GD1
+                        WHERE DATA_LIBERACAO = '{formatted_date}'
+                    """
+                    conn.execute(text(delete_query))
+                    self.print_message(f"[INFO] Registros com data {formatted_date} excluídos com sucesso.", "green")
+                    return most_recent_date
+
+                self.print_message("[INFO] Nenhuma data encontrada na tabela.", "yellow")
+                return None
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao manipular dados da tabela: {e}", "red")
+            return None
+
+    def delete_file(self, file_path_ercho):
+        try:
+            if os.path.exists(file_path_ercho):
+                os.remove(file_path_ercho)
+                self.print_message(f"[INFO] Arquivo {file_path_ercho} excluído com sucesso.", "blue")
+            else:
+                self.print_message(f"[ERRO] Arquivo {file_path_ercho} não encontrado.", "red")
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao excluir o arquivo {file_path_ercho}: {e}", "red")
+
+    def run_sap_script(self, target_date) -> bool:
+        """
+        Executa extração no SAP e grava mmgd_ercho_gd1.txt
+        Retorna True se executou sem exceção, False caso contrário.
+        """
+        try:
+            file_path_ercho = r"C:\MMGD\database\entrada\sap\mmgd_ercho_gd1.txt"
+            self.delete_file(file_path_ercho)
+
+            date_str = target_date.strftime("%d%m%Y")
+            self.print_message(f"[INFO] Extraindo dados para a data: {date_str}", "blue")
+
+            # ==========================================================
+            # MODIFICAÇÃO (3): aguarda SAP ficar pronto antes do maximize/sendVKey
+            # ==========================================================
+            if not self.wait_ready(60):
+                self.print_message("[ERRO] Sessão SAP não ficou pronta a tempo (timeout).", "red")
+                return False
+
+            session = self.session
+
+            session.findById("wnd[0]").maximize()
+            session.findById("wnd[0]/tbar[0]/okcd").text = "/NSE16N"
+            session.findById("wnd[0]").sendVKey(0)
+            session.findById("wnd[0]/usr/ctxtGD-TAB").text = "ERCHO"
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/ctxtGD-VARIANT").text = "/ERCHO_ST"  # MMGD_LIBERACAO_ERCHO_GD1
+            session.findById("wnd[0]/usr/ctxtGD-VARIANT").setFocus()
+            session.findById("wnd[0]/usr/ctxtGD-VARIANT").caretPosition = 9
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/txtGD-MAX_LINES").text = ""
+            session.findById("wnd[0]/usr/txtGD-MAX_LINES").setFocus()
+            session.findById("wnd[0]/usr/txtGD-MAX_LINES").caretPosition = 0
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-LOW[2,5]").text = date_str
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-HIGH[3,5]").text = date_str
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-HIGH[3,5]").setFocus()
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-HIGH[3,5]").caretPosition = 8
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+
+            session.findById("wnd[0]/usr/cntlRESULT_LIST/shellcont/shell").pressToolbarContextButton("&MB_EXPORT")
+            session.findById("wnd[0]/usr/cntlRESULT_LIST/shellcont/shell").selectContextMenuItem("&PC")
+
+            session.findById(
+                "wnd[1]/usr/subSUBSCREEN_STEPLOOP:SAPLSPO5:0150/sub:SAPLSPO5:0150/radSPOPLI-SELFLAG[1,0]"
+            ).select()
+            session.findById(
+                "wnd[1]/usr/subSUBSCREEN_STEPLOOP:SAPLSPO5:0150/sub:SAPLSPO5:0150/radSPOPLI-SELFLAG[1,0]"
+            ).setFocus()
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            session.findById("wnd[1]/usr/ctxtDY_PATH").text = r"C:\\MMGD\\database\\entrada\\sap\\"
+            session.findById("wnd[1]/usr/ctxtDY_FILENAME").text = "mmgd_ercho_gd1.txt"
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").text = "4110"
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").setFocus()
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").caretPosition = 4
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            return True
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao executar o script SAP: {e}", "red")
+            return False
+
+    def import_to_hana(self, file_path_ercho) -> bool:
+        """
+        Importa mmgd_ercho_gd1.txt para HANA.
+        Retorna True se importou com sucesso, False se deu erro.
+        """
+        try:
+            if not os.path.exists(file_path_ercho):
+                self.print_message(f"[ERRO] Arquivo {file_path_ercho} não encontrado para importação.", "red")
+                return False
+
+            df = pd.read_csv(file_path_ercho, sep='\t', skiprows=3, header=None)
+            df = df.iloc[:, 1:]
+            df.columns = ["DOC_CALCULO", "NE", "VALIDACAO", "ANOMALIA_MANUAL", "DATA_LIBERACAO", "MATRICULA", "DESVIO"]
+
+            df = df[df["DOC_CALCULO"].notna() & (df["DOC_CALCULO"].astype(str).str.strip() != "Nº doc.cálc.")]
+
+            def convert_date(value):
+                if pd.notna(value) and str(value).strip() != "":
+                    try:
+                        return pd.to_datetime(value, format="%d.%m.%Y").strftime("%Y-%m-%d")
+                    except ValueError:
+                        return None
+                return None
+
+            df["DATA_LIBERACAO"] = df["DATA_LIBERACAO"].apply(convert_date)
+
+            if not df.empty:
+                df.to_sql('MMGD_LIBERACAO_ERCHO_GD1', self.hana_conn, schema='CLB356379', if_exists='append', index=False)
+                self.print_message("[SUCESSO] Dados importados para a tabela MMGD_LIBERACAO_ERCHO_GD1.", "green")
+                return True
+            else:
+                self.print_message("[AVISO] Nenhuma linha válida para importação.", "yellow")
+                return True  # vazio não é necessariamente erro
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao importar dados para o HANA: {e}", "red")
+            return False
+
+    def print_message(self, message, color):
+        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # Mantive o formato atual para não quebrar seu padrão de logs
+        print(f"\n{current_time} - {(message, color)}\n")
+
+    def process_data(self):
+        """
+        Fluxo principal do ERCHO:
+          - Apaga arquivo
+          - Apaga registros do último dia na tabela
+          - Para cada dia, executa SAP e importa
+          - Ao final, registra MMGD_ATUALIZACAO com SUCESSO/ERRO
+        """
+        file_path_ercho = r"C:\MMGD\database\entrada\sap\mmgd_ercho_gd1.txt"
+        overall_ok = True
+
+        try:
+            self.delete_file(file_path_ercho)
+
+            most_recent_date = self.delete_hana_table()
+            if most_recent_date is None:
+                start_date = datetime.today().date() - timedelta(days=1)
+            else:
+                if hasattr(most_recent_date, 'date'):
+                    start_date = most_recent_date.date()
+                else:
+                    start_date = most_recent_date
+
+            today = datetime.today().date()
+            current_date = start_date
+
+            while current_date <= today:
+                ok_sap = self.run_sap_script(current_date)
+                ok_imp = self.import_to_hana(file_path_ercho)
+
+                if not ok_sap or not ok_imp:
+                    overall_ok = False
+
+                current_date += timedelta(days=1)
+
+            if overall_ok:
+                self.print_message("[SUCESSO] Processo Finalizado!", "green")
+                self.registrar_atualizacao("SUCESSO")
+            else:
+                self.print_message("[AVISO] Processo finalizado com falhas em alguma etapa.", "yellow")
+                self.registrar_atualizacao("ERRO", "Falha em SAP/Import em algum dia")
+
+        except Exception as e:
+            overall_ok = False
+            self.print_message(f"[ERRO] Erro durante o processo: {e}", "red")
+            self.registrar_atualizacao("ERRO", str(e))
+
+
+def main():
+    try:
+        load_dotenv(r'C:\CLB342609\acessos\acesso.txt')
+
+        host = os.getenv('HOST')
+        user = os.getenv('USER')
+        port = os.getenv('PORT')
+        password = os.getenv('PASSWORD')
+        database = os.getenv('DATABASE')
+
+        sap_automation = SAPAutomation(host=host, user=user, port=port, password=password, database=database)
+        sap_automation.process_data()
+
+    except Exception as e:
+        print(f"{('[ERRO] Erro durante o processo:', 'red')} {e}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+#C:\MMGD\scripts\18_ApiLiberacao\GD1\02_gerar_base_liberacao.py
+import warnings
+import os
+import time
+import io
+import math
+import pandas as pd
+from sqlalchemy import create_engine, text
+from datetime import datetime
+from colorama import init
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+
+def fix_mojibake(value: str) -> str:
+    if not isinstance(value, str):
+        return value
+    if any(ch in value for ch in ("Ã", "Â", " ", "ƒ", "‡")):
+        try:
+            return value.encode("cp1252").decode("utf-8")
+        except Exception:
+            return value
+    return value
+
+
+class SAPAutomation:
+    # ✅ pasta de saída (pendente) solicitada
+    OUTPUT_DIR_DEFAULT = r"C:\MMGD\database\entrada\liberacao\GD1\Pendente"
+
+    def __init__(self, host, user, port, password, database):
+        self.hana_conn = create_engine(f"hana://{user}:{password}@{host}:{port}/{database}")
+
+    def log(self, msg):
+        print(f"\n{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - {msg}\n")
+
+    # ✅ Limpa pasta (exclui arquivos existentes)
+    def limpar_pasta(self, folder_path: str):
+        os.makedirs(folder_path, exist_ok=True)
+
+        removidos = 0
+        erros = 0
+
+        for nome in os.listdir(folder_path):
+            caminho = os.path.join(folder_path, nome)
+            if os.path.isfile(caminho):
+                try:
+                    os.remove(caminho)
+                    removidos += 1
+                except Exception:
+                    erros += 1
+
+        self.log(f"[INFO] Pasta limpa: {folder_path} | Arquivos removidos: {removidos} | Erros: {erros}")
+        return True
+
+    # ✅ NOVA: Gera TXT em lotes (10.000 linhas por arquivo) na pasta Pendente
+    def export_base_liberacao_txt_em_lotes(
+        self,
+        output_dir=OUTPUT_DIR_DEFAULT,
+        prefix="liberar_doc",
+        chunk_size=40000,   # ✅ 10 mil por arquivo
+        retries=2,
+        wait_seconds=5,
+        limpar_output_dir=True
+    ):
+        """
+        Gera N arquivos TXT (1 coluna: CONTACONTRATO) em lotes de 10.000 linhas.
+
+        Ex.: 25.500 -> 3 arquivos (10.000 + 10.000 + 5.500)
+
+        Salva em:
+            C:\\MMGD\\database\\entrada\\liberacao\\Pendente
+
+        Arquivos:
+            liberar_doc_01.txt, liberar_doc_02.txt, ...
+        """
+
+        sql_query = 'SELECT DISTINCT CONTACONTRATO FROM CLB356379.MMGD_48_LIBERACAO_GD1_PENDENTE mbe'
+        # sql_query = 'SELECT DISTINCT CONTACONTRATO FROM CLB356379.MMGD_39_TEXTO_GD1_STATUS'
+        os.makedirs(output_dir, exist_ok=True)
+
+        # ✅ (opcional) limpa pasta Pendente antes de gerar (recomendado)
+        if limpar_output_dir:
+            self.limpar_pasta(output_dir)
+
+        for attempt in range(1, retries + 1):
+            try:
+                self.log(f"[INFO] Executando consulta (tentativa {attempt}/{retries}) -> {sql_query}")
+
+                with self.hana_conn.connect() as conn:
+                    df_raw = pd.read_sql_query(text(sql_query), conn)
+
+                self.log(f"[INFO] Consulta OK. Linhas retornadas: {len(df_raw):,} | Colunas: {len(df_raw.columns)}")
+
+                df_final = df_raw
+
+                # Caso venha uma única coluna com blob (ex.: conteúdo com '|')
+                if len(df_raw.columns) == 1:
+                    col = df_raw.columns[0]
+                    text_blob = "\n".join(df_raw[col].astype(str).tolist())
+
+                    if "|" in text_blob:
+                        df_final = pd.read_csv(
+                            io.StringIO(text_blob),
+                            sep="|",
+                            dtype=str,
+                            keep_default_na=False
+                        )
+
+                # corrige caracteres quebrados
+                for c in df_final.columns:
+                    df_final[c] = df_final[c].astype(str).apply(fix_mojibake)
+
+                # ✅ precisa ser lista de CONTACONTRATO (1 coluna)
+                if len(df_final.columns) != 1:
+                    cols_up = [str(c).strip().upper() for c in df_final.columns]
+                    if "CONTACONTRATO" in cols_up:
+                        idx = cols_up.index("CONTACONTRATO")
+                        df_final = df_final.iloc[:, [idx]]
+                    else:
+                        raise RuntimeError(
+                            f"Esperado 1 coluna (CONTACONTRATO). Colunas encontradas: {list(df_final.columns)}"
+                        )
+
+                col = df_final.columns[0]
+                lines = df_final[col].astype(str).tolist()
+
+                # limpa valores vazios
+                lines = [str(x).strip() for x in lines if x is not None and str(x).strip() != ""]
+                total = len(lines)
+
+                if total == 0:
+                    self.log("[WARNING] Nenhuma linha válida encontrada para exportação (CONTACONTRATO vazio).")
+                    return True
+
+                n_files = math.ceil(total / int(chunk_size))
+                digits = max(2, len(str(n_files)))  # liberar_doc_01...
+
+                self.log(f"[INFO] Gerando arquivos em lotes: {chunk_size} linhas | Total: {total} | Arquivos: {n_files}")
+
+                for i in range(n_files):
+                    start = i * chunk_size
+                    end = min(start + chunk_size, total)
+                    lote = lines[start:end]
+
+                    nome_arquivo = f"{prefix}_{str(i + 1).zfill(digits)}.txt"
+                    output_path = os.path.join(output_dir, nome_arquivo)
+
+                    with open(output_path, "w", encoding="utf-8", newline="\n") as f:
+                        f.write("\n".join(lote) + ("\n" if lote else ""))
+
+                    self.log(f"[SUCESSO] Arquivo gerado: {output_path} | Linhas: {len(lote)}")
+
+                self.log("[SUCESSO] Todos os arquivos de liberação foram gerados com sucesso!")
+                return True
+
+            except Exception as e:
+                self.log(f"[ERRO] Falha ao consultar/exportar: {e}")
+
+                import traceback
+                self.log(f"[TRACEBACK]\n{traceback.format_exc()}")
+
+                if attempt < retries:
+                    self.log(f"[INFO] Aguardando {wait_seconds}s para tentar novamente...")
+                    time.sleep(wait_seconds)
+
+        self.log("[ERRO] Todas as tentativas falharam.")
+        return False
+
+
+def main():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(r"C:\CLB342609\acessos\acesso.txt")
+
+        host = os.getenv("HOST")
+        user = os.getenv("USER")
+        port = os.getenv("PORT")
+        password = os.getenv("PASSWORD")
+        database = os.getenv("DATABASE")
+
+        if not all([host, user, port, password, database]):
+            print("\n[ERRO] Falta alguma variável de ambiente (HOST/USER/PORT/PASSWORD/DATABASE)\n")
+            return
+
+        sap_automation = SAPAutomation(host=host, user=user, port=port, password=password, database=database)
+
+        ok = sap_automation.export_base_liberacao_txt_em_lotes(
+            output_dir=r"C:\MMGD\database\entrada\liberacao\GD1\Pendente",
+            prefix="liberar_doc",
+            chunk_size=40000,
+            retries=2,
+            wait_seconds=5,
+            limpar_output_dir=True  # ✅ limpa a pasta antes de gerar
+        )
+
+        if ok:
+            print("\n[SUCESSO] Processo finalizado!\n")
+        else:
+            print("\n[ERRO] Processo finalizado com falha na exportação.\n")
+
+    except Exception as e:
+        print(f"\n[ERRO] Erro durante o processo: {e}\n")
+        import traceback
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+#C:\MMGD\scripts\18_ApiLiberacao\GD1\03_liberacao_lsmw.py
+import warnings
+import os
+import time
+import re
+import csv
+from datetime import datetime
+from typing import Tuple, List
+
+import win32com.client as w32
+from sqlalchemy import create_engine
+from termcolor import colored
+from colorama import init
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+
+class SAPAutomation:
+    # -------------------------------------------------------
+    # Diretórios LSMW
+    # -------------------------------------------------------
+    INPUT_DIR     = r"C:\MMGD\database\entrada\liberacao\GD1\Pendente"
+    PROCESSED_DIR = r"C:\MMGD\database\entrada\liberacao\GD1\Concluido"
+
+    ID_STATUS = "wnd[0]/sbar"
+
+    # -------------------------------------------------------
+    # Parâmetros SM37
+    # -------------------------------------------------------
+    SM37_EXPORT_DIR       = r"C:\MMGD\database\entrada\status_lsmw"
+    SM37_EXPORT_FILE      = "base_liberacao_gd1.txt"
+    SM37_EXPORT_ENCODING  = "4110"
+
+    JOB_NAME_TARGET       = "LIBERAR_05"
+    STATUS_OK             = "CONCL"
+    RECHECK_INTERVAL_SEC  = 30
+    FILE_WAIT_TIMEOUT_SEC = 60
+    FILE_WAIT_POLL_SEC    = 1
+
+    # -------------------------------------------------------
+    def __init__(self, host, user, port, password, database):
+        self.hana_conn = create_engine(f'hana://{user}:{password}@{host}:{port}/{database}')
+        self.session = self.sap_connect()
+
+        self.matricula_sap = self.obter_matricula_sap()
+
+        os.makedirs(self.INPUT_DIR, exist_ok=True)
+        os.makedirs(self.PROCESSED_DIR, exist_ok=True)
+        os.makedirs(self.SM37_EXPORT_DIR, exist_ok=True)
+
+    # -------------------------------------------------------
+    # SAP Connect
+    # -------------------------------------------------------
+    def sap_connect(self):
+        SapGuiAuto = w32.GetObject("SAPGUI")
+        application = SapGuiAuto.GetScriptingEngine
+        connection = application.Children(0)
+        session = connection.Children(0)
+        return session
+
+    # -------------------------------------------------------
+    # Matrícula SAP
+    # -------------------------------------------------------
+    def obter_usuario_sap(self) -> str:
+        try:
+            return getattr(self.session.Info, "User", None) or "DESCONHECIDO"
+        except Exception:
+            return "DESCONHECIDO"
+
+    def extrair_matricula_com_iniciais(self, texto: str) -> str:
+        if not texto:
+            return None
+        s = str(texto).strip()
+        m = re.search(r'([A-Za-z]{1,10})[\._\-\s]*([0-9]{4,12})', s)
+        if m:
+            return (m.group(1) + m.group(2)).upper()
+        m = re.search(r'([0-9]{4,12})', s)
+        if m:
+            return m.group(1)
+        return s.upper()
+
+    def obter_matricula_sap(self) -> str:
+        matricula_env = os.environ.get("MATRICULA_SAP")
+        if matricula_env and str(matricula_env).strip():
+            return self.extrair_matricula_com_iniciais(str(matricula_env).strip())
+        user_sap = self.obter_usuario_sap()
+        return self.extrair_matricula_com_iniciais(user_sap)
+
+    # -------------------------------------------------------
+    # Utilitários gerais
+    # -------------------------------------------------------
+    def print_message(self, message, color="white"):
+        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        print(f"\n{current_time} - {colored(message, color)}\n")
+
+    def debug_status(self):
+        try:
+            title = self.session.findById("wnd[0]").Text
+        except Exception:
+            title = "<sem título>"
+        try:
+            sbar = self.session.findById("wnd[0]/sbar").Text
+        except Exception:
+            sbar = "<sem statusbar>"
+        self.print_message(f"[DEBUG] Tela: {title} | StatusBar: {sbar}", "yellow")
+
+    def wait_for_id(self, id_path, timeout=20, interval=0.3):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                self.session.findById(id_path)
+                return True
+            except Exception:
+                time.sleep(interval)
+        return False
+
+    def is_busy(self):
+        try:
+            return bool(self.session.Busy)
+        except Exception:
+            return False
+
+    def wait_not_busy(self, timeout=3600, interval=0.2):
+        end = time.time() + timeout
+        while time.time() < end:
+            if not self.is_busy():
+                return True
+            time.sleep(interval)
+        return False
+
+    def handle_possible_popup(self):
+        try:
+            popup = self.session.findById("wnd[1]")
+            try:
+                popup.sendVKey(0)
+            except Exception:
+                pass
+            time.sleep(0.2)
+        except Exception:
+            pass
+
+    def get_statusbar_text(self):
+        try:
+            return self.session.findById(self.ID_STATUS).Text
+        except Exception:
+            return ""
+
+    def remove_bom_if_any(self, file_path):
+        if not os.path.exists(file_path):
+            return
+        with open(file_path, "rb") as f:
+            data = f.read()
+        if data.startswith(b"\xef\xbb\xbf"):
+            self.print_message(
+                f"[INFO] BOM detectado em {os.path.basename(file_path)}. Removendo...", "yellow"
+            )
+            with open(file_path, "wb") as f:
+                f.write(data[3:])
+
+    def listar_arquivos_txt(self, folder_path) -> List[str]:
+        if not os.path.exists(folder_path):
+            raise FileNotFoundError(f"Pasta não encontrada: {folder_path}")
+        files = []
+        for fname in os.listdir(folder_path):
+            fpath = os.path.join(folder_path, fname)
+            if os.path.isfile(fpath) and fname.lower().endswith(".txt"):
+                files.append(fpath)
+        files.sort()
+        return files
+
+    def _move_to_processed(self, file_path: str, ok: bool) -> str:
+        os.makedirs(self.PROCESSED_DIR, exist_ok=True)
+        base      = os.path.basename(file_path)
+        name, ext = os.path.splitext(base)
+        suffix    = "OK" if ok else "ERRO"
+        stamp     = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest      = os.path.join(self.PROCESSED_DIR, f"{name}_{suffix}_{stamp}{ext}")
+        os.replace(file_path, dest)
+        return dest
+
+    def _formatar_tempo(self, segundos: float) -> str:
+        segundos = int(round(segundos))
+        h = segundos // 3600
+        m = (segundos % 3600) // 60
+        s = segundos % 60
+        return f"{h:02d}:{m:02d}:{s:02d}"
+
+    def _formatar_dt(self, dt: datetime) -> str:
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    # -------------------------------------------------------
+    # SM37 – helpers
+    # -------------------------------------------------------
+    def _norm(self, s: str) -> str:
+        return (s or "").strip().upper()
+
+    def _norm_status(self, s: str) -> str:
+        s = self._norm(s)
+        s = s.replace(".", "")
+        return s
+
+    def get_export_path(self) -> str:
+        return os.path.join(self.SM37_EXPORT_DIR, self.SM37_EXPORT_FILE)
+
+    def delete_old_export_file(self, retries=5, delay=1.0) -> bool:
+        try:
+            os.makedirs(self.SM37_EXPORT_DIR, exist_ok=True)
+            export_path = self.get_export_path()
+
+            if not os.path.exists(export_path):
+                self.print_message(
+                    f"[INFO] Nenhum arquivo antigo para deletar: {export_path}", "cyan"
+                )
+                return True
+
+            for attempt in range(1, retries + 1):
+                try:
+                    os.remove(export_path)
+                    self.print_message(
+                        f"[INFO] Arquivo antigo deletado: {export_path}", "green"
+                    )
+                    return True
+                except PermissionError:
+                    self.print_message(
+                        f"[WARN] Arquivo em uso (tentativa {attempt}/{retries}). "
+                        f"Feche antes de continuar: {export_path}",
+                        "yellow",
+                    )
+                    time.sleep(delay)
+                except Exception as e:
+                    self.print_message(f"[ERRO] Falha ao deletar arquivo antigo: {e}", "red")
+                    time.sleep(delay)
+
+            self.print_message(
+                f"[ERRO] Não foi possível deletar após {retries} tentativas: {export_path}", "red"
+            )
+            return False
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro na rotina de deleção: {e}", "red")
+            return False
+
+    def wait_for_export_file(self, timeout_sec=None, poll_sec=None) -> bool:
+        timeout_sec = timeout_sec or self.FILE_WAIT_TIMEOUT_SEC
+        poll_sec    = poll_sec    or self.FILE_WAIT_POLL_SEC
+        export_path = self.get_export_path()
+        end = time.time() + timeout_sec
+        while time.time() < end:
+            if os.path.exists(export_path):
+                try:
+                    if os.path.getsize(export_path) > 0:
+                        return True
+                except Exception:
+                    pass
+            time.sleep(poll_sec)
+        return False
+
+    # -------------------------------------------------------
+    # SM37 – parse do TXT exportado
+    # -------------------------------------------------------
+    def parse_sm37_txt(self, file_path: str):
+        rows = []
+        if not os.path.exists(file_path):
+            return rows
+
+        content = None
+        for enc in ("utf-8", "latin-1"):
+            try:
+                with open(file_path, "r", encoding=enc, errors="replace") as f:
+                    content = f.read().splitlines()
+                break
+            except Exception:
+                continue
+
+        if content is None:
+            return rows
+
+        for line in content:
+            line_stripped = line.strip("\n")
+
+            if not line_stripped.strip().startswith("|"):
+                continue
+            if set(line_stripped.replace("|", "").strip()) <= set("-"):
+                continue
+
+            # índices posicionais fixos — NÃO filtra vazios
+            parts = [p.strip() for p in line_stripped.split("|")]
+
+            if len(parts) < 10:
+                continue
+
+            nome_job    = parts[1]
+            autor       = parts[3]
+            status      = parts[4]
+            data_inicio = parts[5]
+            hora_inicio = parts[6]
+            data_final  = parts[7]
+            hora_fim    = parts[8]
+            duracao     = parts[9]
+
+            if not nome_job or nome_job.startswith("*"):
+                continue
+
+            rows.append({
+                "NomeJob":     nome_job,
+                "Autor":       autor,
+                "Status":      status,
+                "Data_inicio": data_inicio,
+                "Hora_inicio": hora_inicio,
+                "Data_final":  data_final,
+                "Hora_fim":    hora_fim,
+                "Duracao":     duracao,
+            })
+
+        return rows
+
+    # -------------------------------------------------------
+    # SM37 – validação: todas as linhas do job devem ser CONCL
+    # -------------------------------------------------------
+    def validate_sm37_export(self, data_atual: str) -> bool:
+        export_path = self.get_export_path()
+        rows = self.parse_sm37_txt(export_path)
+
+        if not rows:
+            self.print_message(
+                "[WARN] Arquivo exportado vazio ou não foi possível parsear.", "yellow"
+            )
+            return False
+
+        target_job = self._norm(self.JOB_NAME_TARGET)
+        filtered = [
+            r for r in rows
+            if self._norm(r.get("NomeJob")) == target_job
+            and (r.get("Data_inicio") or "").strip() == data_atual
+        ]
+
+        if not filtered:
+            self.print_message(
+                f"[WARN] Nenhuma linha encontrada para job={self.JOB_NAME_TARGET} "
+                f"na data {data_atual}.",
+                "yellow",
+            )
+            return False
+
+        not_ok = [
+            r for r in filtered
+            if self._norm_status(r.get("Status")) != self.STATUS_OK
+        ]
+
+        if not_ok:
+            self.print_message(
+                f"[INFO] Validação falhou: {len(not_ok)}/{len(filtered)} linhas ainda não CONCL.",
+                "yellow",
+            )
+            for ex in not_ok[:5]:
+                self.print_message(
+                    f"[PENDENTE] Job={ex.get('NomeJob')} Data={ex.get('Data_inicio')} "
+                    f"Status={ex.get('Status')} HoraIni={ex.get('Hora_inicio')}",
+                    "yellow",
+                )
+            return False
+
+        self.print_message(
+            f"[OK] SM37: todas as {len(filtered)} linhas do job {self.JOB_NAME_TARGET} "
+            f"na data {data_atual} estão CONCL.",
+            "green",
+        )
+        return True
+
+    # -------------------------------------------------------
+    # SM37 – exportação (uma tentativa)
+    # -------------------------------------------------------
+    def export_sm37_once(self, data_atual: str) -> bool:
+        session = self.session
+        try:
+            session.findById("wnd[0]").maximize()
+            session.findById("wnd[0]/tbar[0]/okcd").text = "/NSM37"
+            session.findById("wnd[0]").sendVKey(0)
+
+            if not self.wait_for_id("wnd[0]/usr/txtBTCH2170-USERNAME", timeout=20):
+                self.print_message(
+                    "[ERRO] Campo BTCH2170-USERNAME não encontrado na SM37.", "red"
+                )
+                self.debug_status()
+                return False
+
+            session.findById("wnd[0]/usr/txtBTCH2170-USERNAME").text = (
+                self.matricula_sap or ""
+            ).upper()
+            session.findById("wnd[0]/usr/ctxtBTCH2170-FROM_DATE").text = data_atual
+            session.findById("wnd[0]/usr/ctxtBTCH2170-TO_DATE").text  = data_atual
+            session.findById("wnd[0]/usr/ctxtBTCH2170-TO_DATE").setFocus()
+            session.findById("wnd[0]/usr/ctxtBTCH2170-TO_DATE").caretPosition = 10
+            session.findById("wnd[0]").sendVKey(0)
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+
+            if not self.delete_old_export_file(retries=5, delay=1.0):
+                self.print_message(
+                    "[ERRO] Interrompendo: não foi possível remover arquivo antigo.", "red"
+                )
+                return False
+
+            session.findById("wnd[0]/mbar/menu[3]/menu[0]/menu[2]").select()
+
+            if self.wait_for_id("wnd[1]/tbar[0]/btn[0]", timeout=10):
+                session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            if not self.wait_for_id("wnd[1]/usr/ctxtDY_PATH", timeout=20):
+                self.print_message(
+                    "[ERRO] Janela de download (DY_PATH) não apareceu.", "red"
+                )
+                self.debug_status()
+                return False
+
+            session.findById("wnd[1]/usr/ctxtDY_PATH").text             = self.SM37_EXPORT_DIR
+            session.findById("wnd[1]/usr/ctxtDY_FILENAME").text          = self.SM37_EXPORT_FILE
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").text     = self.SM37_EXPORT_ENCODING
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").setFocus()
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").caretPosition = len(
+                self.SM37_EXPORT_ENCODING
+            )
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            if not self.wait_for_export_file():
+                self.print_message(
+                    f"[ERRO] Arquivo não apareceu/ficou vazio: {self.get_export_path()}", "red"
+                )
+                return False
+
+            self.print_message("[INFO] Arquivo SM37 exportado com sucesso.", "cyan")
+            return True
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro durante exportação SM37: {e}", "red")
+            self.debug_status()
+            return False
+
+    # -------------------------------------------------------
+    # SM37 – aguarda CONCL em loop (chamado após cada arquivo)
+    # -------------------------------------------------------
+    def aguardar_conclusao_sm37(self) -> bool:
+        """
+        Exporta a SM37 e verifica se TODAS as linhas do job LIBERAR_05
+        da data de hoje estão com status CONCL.
+        Repete a cada RECHECK_INTERVAL_SEC segundos até confirmar.
+        """
+        data_atual = datetime.now().strftime("%d.%m.%Y")
+
+        self.print_message(
+            f"[SM37] Aguardando conclusão do job '{self.JOB_NAME_TARGET}' "
+            f"(data={data_atual}, usuário={self.matricula_sap})...",
+            "blue",
+        )
+
+        tentativa = 0
+        while True:
+            tentativa += 1
+            self.print_message(
+                f"[SM37] Tentativa #{tentativa}: exportar e validar...", "cyan"
+            )
+
+            ok_export = self.export_sm37_once(data_atual)
+            if not ok_export:
+                self.print_message(
+                    f"[SM37] Falha na exportação. Aguardando {self.RECHECK_INTERVAL_SEC}s...",
+                    "yellow",
+                )
+                time.sleep(self.RECHECK_INTERVAL_SEC)
+                continue
+
+            ok_validacao = self.validate_sm37_export(data_atual)
+            if ok_validacao:
+                self.print_message(
+                    "[SM37] Job concluído! Prosseguindo para o próximo arquivo.", "green"
+                )
+                return True
+
+            self.print_message(
+                f"[SM37] Job ainda não CONCL. Aguardando {self.RECHECK_INTERVAL_SEC}s...",
+                "yellow",
+            )
+            time.sleep(self.RECHECK_INTERVAL_SEC)
+
+    # -------------------------------------------------------
+    # LSMW (1 arquivo) – LIBERAR_05
+    # -------------------------------------------------------
+    def run_sap_script_lsmw(self, file_path: str) -> Tuple[bool, str]:
+        session       = self.session
+        file_name     = os.path.basename(file_path)
+        usuario_macro = (self.matricula_sap or "").strip().upper()
+
+        self.remove_bom_if_any(file_path)
+
+        try:
+            if not os.path.exists(file_path):
+                return False, f"Arquivo não encontrado: {file_path}"
+
+            if not usuario_macro or usuario_macro == "DESCONHECIDO":
+                self.print_message(
+                    "[ERRO] Não foi possível identificar o usuário logado no SAP.", "red"
+                )
+                self.debug_status()
+                return False, "Usuário SAP não identificado"
+
+            if not self.wait_not_busy(timeout=600):
+                return False, "Sessão não ficou disponível (timeout)."
+
+            self.handle_possible_popup()
+
+            self.print_message(f"[INFO] Usuário SAP (dinâmico): {usuario_macro}", "blue")
+            self.print_message(f"[INFO] Arquivo: {file_path}", "blue")
+
+            session.findById("wnd[0]").maximize()
+            session.findById("wnd[0]/tbar[0]/okcd").text = "/NLSMW"
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/ctxt/SAPDMC/LSSCREEN-PROJECT").text = "FATURAMENTO"
+            session.findById("wnd[0]/usr/ctxt/SAPDMC/LSSCREEN-SUBPROJ").text = "CCGF"
+            session.findById("wnd[0]/usr/ctxt/SAPDMC/LSSCREEN-OBJECT").text  = "LIBERAR_05_2"
+            session.findById("wnd[0]/usr/ctxt/SAPDMC/LSSCREEN-OBJECT").setFocus()
+            session.findById("wnd[0]/usr/ctxt/SAPDMC/LSSCREEN-OBJECT").caretPosition = 12
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+
+            # Step 6
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[6,0]"
+            ).select()
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[6,0]"
+            ).setFocus()
+            session.findById("wnd[0]/tbar[1]/btn[32]").press()
+            session.findById("wnd[0]/tbar[1]/btn[25]").press()
+
+            session.findById("wnd[0]/usr/lbl[43,6]").setFocus()
+            session.findById("wnd[0]/usr/lbl[43,6]").caretPosition = 17
+            session.findById("wnd[0]").sendVKey(2)
+
+            if not self.wait_for_id("wnd[1]/usr/ctxt/SAPDMC/LSFSCREEN-FILENAME", timeout=20):
+                self.print_message("[ERRO] Janela de seleção de arquivo (wnd[1]) não apareceu.", "red")
+                self.debug_status()
+                return False, "Popup de arquivo não apareceu"
+
+            session.findById("wnd[1]/usr/ctxt/SAPDMC/LSFSCREEN-FILENAME").text = file_path
+            session.findById("wnd[1]/usr/txt/SAPDMC/LSFSCREEN-FILETEXT").text  = file_name
+            session.findById("wnd[1]/usr/txt/SAPDMC/LSFSCREEN-FILETEXT").setFocus()
+            session.findById("wnd[1]/usr/txt/SAPDMC/LSFSCREEN-FILETEXT").caretPosition = len(file_name)
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            session.findById("wnd[0]/tbar[0]/btn[11]").press()
+            session.findById("wnd[0]/tbar[0]/btn[3]").press()
+
+            # Step 8
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[8,0]"
+            ).select()
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[8,0]"
+            ).setFocus()
+            session.findById("wnd[0]/tbar[1]/btn[32]").press()
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+            session.findById("wnd[0]/tbar[0]/btn[3]").press()
+            session.findById("wnd[0]/tbar[0]/btn[3]").press()
+
+            # Step 10
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[10,0]"
+            ).select()
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[10,0]"
+            ).setFocus()
+            session.findById("wnd[0]/tbar[1]/btn[32]").press()
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+            session.findById("wnd[0]/tbar[0]/btn[3]").press()
+            session.findById("wnd[0]/tbar[0]/btn[3]").press()
+
+            # Step 12
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[12,0]"
+            ).select()
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[12,0]"
+            ).setFocus()
+            session.findById("wnd[0]/tbar[1]/btn[32]").press()
+
+            session.findById("wnd[0]/usr/txtP_SIZE").text  = "100"
+            session.findById("wnd[0]/usr/txtP_GROUP").text = "LIBERAR_05"
+            session.findById("wnd[0]/usr/txtP_USER").text  = usuario_macro
+            session.findById("wnd[0]/usr/txtP_USER").setFocus()
+            session.findById("wnd[0]/usr/txtP_USER").caretPosition = len(usuario_macro)
+
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+
+            if self.wait_for_id("wnd[1]/tbar[0]/btn[0]", timeout=10):
+                session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            # Step 13
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[13,0]"
+            ).setFocus()
+            session.findById("wnd[0]/tbar[1]/btn[32]").press()
+
+            session.findById(
+                "wnd[0]/usr/subD1000_HEADER:SAPMSBDC_CC:1005/txtD0100-MAPN"
+            ).text = "LIBERAR_05"
+
+            session.findById(
+                "wnd[0]/usr/subD1000_HEADER:SAPMSBDC_CC:1005/txtD0100-CREATOR"
+            ).text = usuario_macro
+            session.findById(
+                "wnd[0]/usr/subD1000_HEADER:SAPMSBDC_CC:1005/txtD0100-CREATOR"
+            ).setFocus()
+            session.findById(
+                "wnd[0]/usr/subD1000_HEADER:SAPMSBDC_CC:1005/txtD0100-CREATOR"
+            ).caretPosition = len(usuario_macro)
+            session.findById("wnd[0]").sendVKey(0)
+
+            if self.wait_for_id("wnd[0]/usr/tabsD1000_TABSTRIP/tabpNEU", timeout=10):
+                session.findById("wnd[0]/usr/tabsD1000_TABSTRIP/tabpNEU").select()
+
+            session.findById("wnd[0]/mbar/menu[1]/menu[0]").select()
+            session.findById("wnd[0]/mbar/menu[0]/menu[1]").select()
+
+            if self.wait_for_id("wnd[1]/tbar[0]/btn[0]", timeout=10):
+                session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            # Aguarda LSMW terminar de disparar o job
+            self.wait_not_busy(timeout=3600)
+            self.handle_possible_popup()
+
+            status = self.get_statusbar_text()
+            return True, (status or "OK")
+
+        except Exception as e:
+            status = self.get_statusbar_text()
+            return False, f"ERRO: {e} | STATUS: {status}"
+
+    # -------------------------------------------------------
+    # PROCESSAR TODOS (1 por vez) + aguarda SM37 entre arquivos
+    # -------------------------------------------------------
+    def processar_arquivos_liberacao(self, salvar_csv=True, csv_path=None):
+        arquivos = self.listar_arquivos_txt(self.INPUT_DIR)
+        if not arquivos:
+            self.print_message(
+                f"[INFO] Nenhum .txt encontrado em: {self.INPUT_DIR}", "yellow"
+            )
+            return
+
+        self.print_message(f"[INFO] Matrícula SAP detectada: {self.matricula_sap}", "cyan")
+        self.print_message(f"[INFO] Total de arquivos: {len(arquivos)}", "cyan")
+        self.print_message(f"[INFO] Origem:  {self.INPUT_DIR}", "cyan")
+        self.print_message(f"[INFO] Destino: {self.PROCESSED_DIR}", "cyan")
+
+        results         = []
+        inicio_geral_dt = datetime.now()
+        inicio_geral_ep = time.time()
+
+        for idx, file_path in enumerate(arquivos, 1):
+            base = os.path.basename(file_path)
+            self.print_message(f"[{idx}/{len(arquivos)}] INICIANDO -> {base}", "white")
+
+            inicio_dt = datetime.now()
+            start     = time.time()
+
+            # ── 1. Processa o arquivo na LSMW ──────────────────────────
+            ok, status = self.run_sap_script_lsmw(file_path)
+
+            end    = time.time()
+            fim_dt = datetime.now()
+            dur    = end - start
+
+            # ── 2. Move o arquivo (OK ou ERRO) ─────────────────────────
+            try:
+                dest = self._move_to_processed(file_path, ok=ok)
+            except Exception as e:
+                dest = f"ERRO_MOVE: {e}"
+
+            results.append({
+                "arquivo_nome":    base,
+                "arquivo_origem":  file_path,
+                "arquivo_destino": dest,
+                "inicio_datahora": self._formatar_dt(inicio_dt),
+                "fim_datahora":    self._formatar_dt(fim_dt),
+                "duracao_hms":     self._formatar_tempo(dur),
+                "duracao_seg":     round(dur, 2),
+                "ok":              ok,
+                "status_final":    status,
+            })
+
+            cor = "green" if ok else "red"
+            self.print_message(
+                f"[{idx}/{len(arquivos)}] LSMW FINALIZOU -> {base} | "
+                f"Tempo: {self._formatar_tempo(dur)} | {status}",
+                cor,
+            )
+
+            # ── 3. Aguarda SM37 confirmar CONCL antes do próximo arquivo ─
+            if ok and idx < len(arquivos):
+                self.print_message(
+                    f"[{idx}/{len(arquivos)}] Verificando SM37 antes de processar "
+                    f"o próximo arquivo...",
+                    "blue",
+                )
+                self.aguardar_conclusao_sm37()
+
+        fim_geral_dt = datetime.now()
+        total_time   = time.time() - inicio_geral_ep
+
+        self.print_message(f"[RESUMO] INÍCIO:  {self._formatar_dt(inicio_geral_dt)}", "cyan")
+        self.print_message(f"[RESUMO] FIM:     {self._formatar_dt(fim_geral_dt)}", "cyan")
+        self.print_message(f"[RESUMO] DURAÇÃO: {self._formatar_tempo(total_time)}", "cyan")
+        self.print_message(f"[RESUMO] Arquivos: {len(results)}", "cyan")
+
+        if salvar_csv:
+            try:
+                if csv_path is None:
+                    csv_path = os.path.join(self.INPUT_DIR, "log_liberacao_sap_1janela.csv")
+
+                with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                    writer = csv.DictWriter(
+                        f,
+                        fieldnames=[
+                            "arquivo_nome", "arquivo_origem", "arquivo_destino",
+                            "inicio_datahora", "fim_datahora",
+                            "duracao_hms", "duracao_seg",
+                            "ok", "status_final",
+                        ],
+                    )
+                    writer.writeheader()
+                    for r in results:
+                        writer.writerow(r)
+
+                self.print_message(f"[OK] CSV salvo em: {csv_path}", "green")
+            except Exception as e:
+                self.print_message(f"[AVISO] Não foi possível salvar CSV: {e}", "yellow")
+
+
+def load_env_variables(file_path):
+    env_vars = {}
+    try:
+        with open(file_path, 'r', encoding='utf-8') as file:
+            for line in file:
+                line = line.strip()
+                if line and '=' in line and not line.startswith('#'):
+                    key, value = line.split('=', 1)
+                    env_vars[key.strip()] = value.strip()
+    except Exception as e:
+        print(f"[ERRO] Erro ao carregar arquivo de variáveis: {e}")
+    return env_vars
+
+
+def main():
+    try:
+        env_vars = load_env_variables(r"C:\CLB342609\acessos\acesso.txt")
+
+        host     = env_vars.get('HOST')
+        user     = env_vars.get('USER')
+        port     = env_vars.get('PORT')
+        password = env_vars.get('PASSWORD')
+        database = env_vars.get('DATABASE')
+
+        if not all([host, user, port, password, database]):
+            print(colored('[ERRO] Variáveis de conexão incompletas no acesso.txt', 'red'))
+            return
+
+        sap_automation = SAPAutomation(host, user, port, password, database)
+
+        sap_automation.processar_arquivos_liberacao(
+            salvar_csv=True,
+            csv_path=r"C:\MMGD\log_liberacao_sap_1janela.csv"
+        )
+
+    except Exception as e:
+        print(f"{colored('[ERRO] Erro durante o processo:', 'red')} {e}")
+        import traceback
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+#C:\MMGD\scripts\18_ApiLiberacao\GD1\04_sm37_liberacao.py
+import warnings
+import os
+import time
+import re
+import win32com.client as w32
+from sqlalchemy import create_engine
+from datetime import datetime
+from termcolor import colored
+from colorama import init
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+class SAPAutomation:
+    # ✅ Parâmetros do SM37
+    SM37_EXPORT_DIR = r"C:\MMGD\database\entrada\status_lsmw"
+    SM37_EXPORT_FILE = "base_liberacao_gd1.txt"
+    SM37_EXPORT_ENCODING = "4110"
+
+    # ✅ Parâmetros da validação/repetição
+    JOB_NAME_TARGET = "LIBERAR_05"
+    STATUS_OK = "CONCL"
+    RECHECK_INTERVAL_SEC = 30
+    FILE_WAIT_TIMEOUT_SEC = 60
+    FILE_WAIT_POLL_SEC = 1
+
+    def __init__(self, host, user, port, password, database):
+        self.hana_conn = create_engine(f'hana://{user}:{password}@{host}:{port}/{database}')
+        self.session = self.sap_connect()
+
+        # ✅ captura matrícula do usuário logado no SAP (MAIÚSCULO)
+        self.matricula_sap = self.obter_matricula_sap()
+
+    def sap_connect(self):
+        SapGuiAuto = w32.GetObject("SAPGUI")
+        application = SapGuiAuto.GetScriptingEngine
+        connection = application.Children(0)
+
+        # ✅ mantenha Children(0) se for a primeira sessão
+        session = connection.Children(0)
+        return session
+
+    # =========================
+    # CAPTURA MATRÍCULA DO USUÁRIO LOGADO NO SAP
+    # =========================
+    def obter_usuario_sap(self) -> str:
+        """
+        Retorna o usuário logado no SAP (via SAP GUI Scripting).
+        Normalmente isso já vem como matrícula/ID (ex: CLB342609).
+        """
+        try:
+            return getattr(self.session.Info, "User", None) or "DESCONHECIDO"
+        except Exception:
+            return "DESCONHECIDO"
+
+    def extrair_matricula_com_iniciais(self, texto: str) -> str:
+        """Extrai matrícula preservando prefixo (letras) + dígitos e força MAIÚSCULO."""
+        if not texto:
+            return None
+
+        s = str(texto).strip()
+
+        # 1) Letras + separador opcional + dígitos
+        m = re.search(r'([A-Za-z]{1,10})[\._\-\s]*([0-9]{4,12})', s)
+        if m:
+            return (m.group(1) + m.group(2)).upper()
+
+        # 2) Apenas dígitos
+        m = re.search(r'([0-9]{4,12})', s)
+        if m:
+            return m.group(1)
+
+        # 3) Fallback final
+        return s.upper()
+
+    def obter_matricula_sap(self) -> str:
+        """
+        Matrícula do SAP:
+        - Prioriza variável de ambiente MATRICULA_SAP (se existir)
+        - Senão, usa session.Info.User
+        """
+        matricula_env = os.environ.get("MATRICULA_SAP")
+        if matricula_env and str(matricula_env).strip():
+            return self.extrair_matricula_com_iniciais(str(matricula_env).strip())
+
+        user_sap = self.obter_usuario_sap()
+        return self.extrair_matricula_com_iniciais(user_sap)
+
+    # =========================
+    # UTILITÁRIOS
+    # =========================
+    def print_message(self, message, color="white"):
+        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        print(f"\n{current_time} - {colored(message, color)}\n")
+
+    def debug_status(self):
+        """Mostra a barra de status e o título para diagnosticar quando mudar de tela."""
+        try:
+            title = self.session.findById("wnd[0]").Text
+        except Exception:
+            title = "<sem título>"
+
+        try:
+            sbar = self.session.findById("wnd[0]/sbar").Text
+        except Exception:
+            sbar = "<sem statusbar>"
+
+        self.print_message(f"[DEBUG] Tela: {title} | StatusBar: {sbar}", "yellow")
+
+    def wait_for_id(self, id_path, timeout=20, interval=0.3):
+        """Espera o controle existir antes de usar (evita 'control not found')."""
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                self.session.findById(id_path)
+                return True
+            except Exception:
+                time.sleep(interval)
+        return False
+
+    def get_export_path(self) -> str:
+        return os.path.join(self.SM37_EXPORT_DIR, self.SM37_EXPORT_FILE)
+
+    # =========================
+    # DELETA O ARQUIVO ANTIGO ANTES DE EXPORTAR
+    # =========================
+    def delete_old_export_file(self, retries=5, delay=1.0) -> bool:
+        """
+        Deleta o arquivo antigo de exportação antes de gerar um novo.
+        - Cria a pasta se não existir
+        - Tenta deletar com retries (caso esteja em uso)
+        """
+        try:
+            os.makedirs(self.SM37_EXPORT_DIR, exist_ok=True)
+            export_path = self.get_export_path()
+
+            if not os.path.exists(export_path):
+                self.print_message(f"[INFO] Nenhum arquivo antigo para deletar: {export_path}", "cyan")
+                return True
+
+            for attempt in range(1, retries + 1):
+                try:
+                    os.remove(export_path)
+                    self.print_message(f"[INFO] Arquivo antigo deletado: {export_path}", "green")
+                    return True
+                except PermissionError:
+                    self.print_message(
+                        f"[WARN] Arquivo em uso (tentativa {attempt}/{retries}). "
+                        f"Feche o arquivo e/ou Excel/Bloco de Notas: {export_path}",
+                        "yellow"
+                    )
+                    time.sleep(delay)
+                except Exception as e:
+                    self.print_message(f"[ERRO] Falha ao deletar arquivo antigo: {e}", "red")
+                    time.sleep(delay)
+
+            self.print_message(
+                f"[ERRO] Não foi possível deletar o arquivo antigo após {retries} tentativas: {export_path}",
+                "red"
+            )
+            return False
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro na rotina de deleção do arquivo antigo: {e}", "red")
+            return False
+
+    # =========================
+    # ESPERA O ARQUIVO SER GERADO (EXISTIR E TER CONTEÚDO)
+    # =========================
+    def wait_for_export_file(self, timeout_sec=None, poll_sec=None) -> bool:
+        timeout_sec = timeout_sec or self.FILE_WAIT_TIMEOUT_SEC
+        poll_sec = poll_sec or self.FILE_WAIT_POLL_SEC
+
+        export_path = self.get_export_path()
+        end = time.time() + timeout_sec
+
+        while time.time() < end:
+            if os.path.exists(export_path):
+                try:
+                    if os.path.getsize(export_path) > 0:
+                        return True
+                except Exception:
+                    pass
+            time.sleep(poll_sec)
+
+        return False
+
+    # =========================
+    # PARSE DO TXT DO SM37 (TABELA COM PIPE |)
+    # =========================
+    def _norm(self, s: str) -> str:
+        """Normaliza texto: remove espaços e converte em MAIÚSCULO."""
+        return (s or "").strip().upper()
+
+    def _norm_status(self, s: str) -> str:
+        """Normaliza status: remove espaços e ponto final (Concl. -> CONCL)."""
+        s = self._norm(s)
+        s = s.replace(".", "")
+        return s
+
+    def parse_sm37_txt(self, file_path: str):
+        """
+        Lê o txt exportado do SM37 e retorna uma lista de linhas (dict) da tabela.
+
+        ✅ CORREÇÃO: NÃO filtra strings vazias após o split por '|'.
+        Jobs com status 'ativo' não possuem Data_final nem Hora_fim, o que gerava
+        strings vazias que eram removidas, deslocando os índices e fazendo essas
+        linhas serem descartadas (len(parts) < 8). A correção usa índices posicionais
+        fixos, preservando as colunas vazias.
+
+        Estrutura esperada das colunas (índices após split por '|'):
+          0: ''  (borda esquerda)
+          1: NomeJob
+          2: Li
+          3: Autor
+          4: Status
+          5: Data_inicio
+          6: Hora_inicio
+          7: Data_final    ← vazio para jobs ativos
+          8: Hora_fim      ← vazio para jobs ativos
+          9: Duracao
+         10: ''  (borda direita)
+        """
+        rows = []
+        if not os.path.exists(file_path):
+            return rows
+
+        content = None
+        for enc in ("utf-8", "latin-1"):
+            try:
+                with open(file_path, "r", encoding=enc, errors="replace") as f:
+                    content = f.read().splitlines()
+                break
+            except Exception:
+                continue
+
+        if content is None:
+            return rows
+
+        for line in content:
+            line_stripped = line.strip("\n")
+
+            # Ignora linhas que não são de dados
+            if not line_stripped.strip().startswith("|"):
+                continue
+
+            # Ignora linhas separadoras (-------)
+            if set(line_stripped.replace("|", "").strip()) <= set("-"):
+                continue
+
+            # ✅ SEM filtro de strings vazias — mantém posições fixas das colunas
+            parts = [p.strip() for p in line_stripped.split("|")]
+
+            # Mínimo de 10 partes: '' | NomeJob | Li | Autor | Status | DataIni | HoraIni | DataFim | HoraFim | Duracao | ''
+            if len(parts) < 10:
+                continue
+
+            nome_job    = parts[1]
+            # parts[2]  = coluna "Li" (ignorada)
+            autor       = parts[3]
+            status      = parts[4]
+            data_inicio = parts[5]
+            hora_inicio = parts[6]
+            data_final  = parts[7]
+            hora_fim    = parts[8]
+            duracao     = parts[9]
+
+            # Ignora linha de resumo (*Resumo)
+            if not nome_job or nome_job.startswith("*"):
+                continue
+
+            rows.append({
+                "NomeJob":      nome_job,
+                "Autor":        autor,
+                "Status":       status,
+                "Data_inicio":  data_inicio,
+                "Hora_inicio":  hora_inicio,
+                "Data_final":   data_final,
+                "Hora_fim":     hora_fim,
+                "Duracao":      duracao
+            })
+
+        return rows
+
+    # =========================
+    # VALIDAÇÃO: TODAS LINHAS DO JOB NA DATA ATUAL DEVEM ESTAR CONCL.
+    # =========================
+    def validate_sm37_export(self, data_atual: str) -> bool:
+        """
+        Retorna True se:
+          - Para TODAS as linhas em que Data_inicio == data_atual e NomeJob == CALC_ANOM
+          - o Status == Concl. (normalizado)
+        Se não houver nenhuma linha desse job na data atual, retorna False.
+        """
+        export_path = self.get_export_path()
+        rows = self.parse_sm37_txt(export_path)
+
+        if not rows:
+            self.print_message("[WARN] Arquivo exportado vazio ou não foi possível parsear a tabela.", "yellow")
+            return False
+
+        target_job = self._norm(self.JOB_NAME_TARGET)
+
+        filtered = []
+        for r in rows:
+            nome = self._norm(r.get("NomeJob"))
+            data_ini = (r.get("Data_inicio") or "").strip()
+            if nome == target_job and data_ini == data_atual:
+                filtered.append(r)
+
+        if not filtered:
+            self.print_message(
+                f"[WARN] Nenhuma linha encontrada para NomeJob={self.JOB_NAME_TARGET} na data {data_atual}.",
+                "yellow"
+            )
+            return False
+
+        not_ok = []
+        for r in filtered:
+            status_norm = self._norm_status(r.get("Status"))
+            if status_norm != self.STATUS_OK:
+                not_ok.append(r)
+
+        if not_ok:
+            self.print_message(
+                f"[INFO] Validação falhou: {len(not_ok)}/{len(filtered)} linhas ainda não estão CONCL.",
+                "yellow"
+            )
+            for ex in not_ok[:5]:
+                self.print_message(
+                    f"[PENDENTE] Job={ex.get('NomeJob')} Data={ex.get('Data_inicio')} "
+                    f"Status={ex.get('Status')} HoraIni={ex.get('Hora_inicio')}",
+                    "yellow"
+                )
+            return False
+
+        self.print_message(
+            f"[OK] Validação passou: todas as {len(filtered)} linhas do job {self.JOB_NAME_TARGET} "
+            f"na data {data_atual} estão CONCL.",
+            "green"
+        )
+        return True
+
+    # =========================
+    # EXPORTAÇÃO SM37 (UMA ÚNICA VEZ)
+    # =========================
+    def export_sm37_once(self, data_atual: str) -> bool:
+        """Executa a SM37 e exporta o arquivo txt."""
+        session = self.session
+
+        try:
+            session.findById("wnd[0]").maximize()
+            session.findById("wnd[0]/tbar[0]/okcd").text = "/NSM37"
+            session.findById("wnd[0]").sendVKey(0)
+
+            if not self.wait_for_id("wnd[0]/usr/txtBTCH2170-USERNAME", timeout=20):
+                self.print_message("[ERRO] Campo BTCH2170-USERNAME não encontrado na SM37.", "red")
+                self.debug_status()
+                return False
+
+            session.findById("wnd[0]/usr/txtBTCH2170-USERNAME").text = (self.matricula_sap or "").upper()
+
+            session.findById("wnd[0]/usr/ctxtBTCH2170-FROM_DATE").text = data_atual
+            session.findById("wnd[0]/usr/ctxtBTCH2170-TO_DATE").text = data_atual
+            session.findById("wnd[0]/usr/ctxtBTCH2170-TO_DATE").setFocus()
+            session.findById("wnd[0]/usr/ctxtBTCH2170-TO_DATE").caretPosition = 10
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+
+            if not self.delete_old_export_file(retries=5, delay=1.0):
+                self.print_message("[ERRO] Interrompendo: não foi possível remover o arquivo antigo.", "red")
+                return False
+
+            session.findById("wnd[0]/mbar/menu[3]/menu[0]/menu[2]").select()
+
+            if self.wait_for_id("wnd[1]/tbar[0]/btn[0]", timeout=10):
+                session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            if not self.wait_for_id("wnd[1]/usr/ctxtDY_PATH", timeout=20):
+                self.print_message("[ERRO] Janela de download (DY_PATH) não apareceu.", "red")
+                self.debug_status()
+                return False
+
+            session.findById("wnd[1]/usr/ctxtDY_PATH").text = self.SM37_EXPORT_DIR
+            session.findById("wnd[1]/usr/ctxtDY_FILENAME").text = self.SM37_EXPORT_FILE
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").text = self.SM37_EXPORT_ENCODING
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").setFocus()
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").caretPosition = len(self.SM37_EXPORT_ENCODING)
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            if not self.wait_for_export_file():
+                self.print_message(
+                    f"[ERRO] Exportação executou, mas o arquivo não apareceu/ficou vazio no tempo limite: {self.get_export_path()}",
+                    "red"
+                )
+                return False
+
+            self.print_message("[INFO] Arquivo exportado e detectado no disco.", "cyan")
+            return True
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro durante exportação SM37: {e}", "red")
+            self.debug_status()
+            return False
+
+    # =========================
+    # ROTINA COMPLETA: EXPORTAR + VALIDAR + REPETIR ATÉ CONCLUIR
+    # =========================
+    def run_sap_script_lsmw(self):
+        """
+        Mantive o nome da função por compatibilidade com seu main().
+        Agora:
+          - exporta SM37 para txt
+          - valida se todas as linhas do job CALC_ANOM na data atual estão CONCL.
+          - se não, espera 30s e repete (deleta + exporta + valida)
+        """
+        try:
+            data_atual = datetime.now().strftime("%d.%m.%Y")
+
+            self.print_message(
+                f"[INFO] Iniciando rotina SM37 (job={self.JOB_NAME_TARGET}) | Usuário SAP: {self.matricula_sap} | Data: {data_atual}",
+                "blue"
+            )
+
+            tentativa = 0
+            while True:
+                tentativa += 1
+                self.print_message(f"[INFO] Tentativa #{tentativa}: exportar e validar...", "cyan")
+
+                ok_export = self.export_sm37_once(data_atual)
+                if not ok_export:
+                    self.print_message("[WARN] Falha na exportação. Aguardando 30 segundos para tentar novamente...", "yellow")
+                    time.sleep(self.RECHECK_INTERVAL_SEC)
+                    continue
+
+                ok_validacao = self.validate_sm37_export(data_atual)
+                if ok_validacao:
+                    self.print_message("[SUCESSO] Processo finalizado: todas as linhas estão CONCL.", "green")
+                    return True
+
+                self.print_message("[INFO] Ainda há linhas não CONCL. Aguardando 30 segundos para reprocessar...", "yellow")
+                time.sleep(self.RECHECK_INTERVAL_SEC)
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro na rotina completa SM37: {e}", "red")
+            self.debug_status()
+            return False
+
+
+def load_env_variables(file_path):
+    env_vars = {}
+    try:
+        with open(file_path, 'r', encoding='utf-8') as file:
+            for line in file:
+                line = line.strip()
+                if line and '=' in line and not line.startswith('#'):
+                    key, value = line.split('=', 1)
+                    env_vars[key.strip()] = value.strip()
+    except Exception as e:
+        print(f"[ERRO] Erro ao carregar arquivo de variáveis: {e}")
+    return env_vars
+
+
+def main():
+    try:
+        env_vars = load_env_variables(r"C:\CLB342609\acessos\acesso.txt")
+
+        host = env_vars.get('HOST')
+        user = env_vars.get('USER')
+        port = env_vars.get('PORT')
+        password = env_vars.get('PASSWORD')
+        database = env_vars.get('DATABASE')
+
+        if password:
+            sap_automation = SAPAutomation(host, user, port, password, database)
+            ok = sap_automation.run_sap_script_lsmw()
+
+            if ok:
+                sap_automation.print_message("[SUCESSO] Processo Finalizado!", "green")
+            else:
+                sap_automation.print_message("[ERRO] Processo Finalizado com falhas!", "red")
+        else:
+            print(colored('[ERRO] Não foi possível obter a senha.', 'red'))
+
+    except Exception as e:
+        print(f"{colored('[ERRO] Erro durante o processo:', 'red')} {e}")
+        import traceback
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+#C:\MMGD\scripts\18_ApiLiberacao\GD1\05_ercho_liberacao.py
+import warnings
+import os
+import re
+import getpass
+import win32com.client as w32
+import pandas as pd
+from sqlalchemy import create_engine, text
+from datetime import datetime, timedelta
+from colorama import init
+from dotenv import load_dotenv
+import time  # MODIFICAÇÃO: já usava datetime/timedelta, mas faltava time para wait_ready()
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+class SAPAutomation:
+    def __init__(self, host, user, port, password, database):
+        self.hana_conn = create_engine(f'hana://{user}:{password}@{host}:{port}/{database}')
+        self.session = self.sap_connect()
+
+        # Fixos solicitados para o log MMGD_ATUALIZACAO
+        self.nome_log = "MMGD_LIBERACAO_ERCHO_GD1"
+        self.rpa_log = "04_liberacoes_ercho.py"
+
+        # NOVO: identifica matrículas separadas (Remota e SAP)
+        self.matricula_remota = self.obter_matricula_remota()
+        self.matricula_sap = self.obter_matricula_sap()
+
+    # ==========================================================
+    # MODIFICAÇÃO (1): sap_connect agora usa SAP_CONNECTION_INDEX / SAP_SESSION_INDEX
+    # enviados pelo executor paralelo + espera a sessão ficar pronta
+    # ==========================================================
+    def sap_connect(self):
+        SapGuiAuto = w32.GetObject("SAPGUI")
+        application = SapGuiAuto.GetScriptingEngine  # propriedade
+
+        conn_i = int(os.getenv("SAP_CONNECTION_INDEX", "0"))
+        sess_i = int(os.getenv("SAP_SESSION_INDEX", "0"))
+
+        connection = application.Children(conn_i)
+        session = connection.Children(sess_i)
+
+        # Espera a sessão ficar pronta para evitar COM error
+        end = time.time() + 30
+        while time.time() < end:
+            try:
+                if not session.Busy:
+                    # toque leve para validar que wnd[0] responde
+                    session.findById("wnd[0]").Text
+                    return session
+            except Exception:
+                pass
+            time.sleep(0.2)
+
+        return session
+
+    # ==========================================================
+    # MODIFICAÇÃO (2): helper para aguardar SAP "pronto"
+    # Evita: (-2147483638, 'The data necessary to complete this operation is not yet available.')
+    # ==========================================================
+    def wait_ready(self, timeout=60):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                if not self.session.Busy:
+                    self.session.findById("wnd[0]").Text
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.2)
+        return False
+
+    # =========================
+    # IDENTIFICAÇÃO DO EXECUTOR (REMOTO/VDI + SAP)
+    # =========================
+    def obter_usuario_windows(self) -> str:
+        """
+        Retorna o usuário do Windows no ambiente remoto (Benep/Citrix/VDI).
+        Tenta múltiplas formas para ser resiliente.
+        """
+        try:
+            return os.getlogin()
+        except Exception:
+            pass
+
+        try:
+            return getpass.getuser()
+        except Exception:
+            pass
+
+        return os.environ.get("USERNAME") or os.environ.get("USER") or "DESCONHECIDO"
+
+    def obter_usuario_sap(self) -> str:
+        """
+        Retorna o usuário logado no SAP (se disponível via SAP GUI Scripting).
+        """
+        try:
+            return getattr(self.session.Info, "User", None) or "DESCONHECIDO"
+        except Exception:
+            return "DESCONHECIDO"
+
+    def extrair_matricula_com_iniciais(self, texto: str) -> str:
+        """
+        Extrai matrícula preservando iniciais/prefixo (letras) e colocando em MAIÚSCULO.
+        """
+        if not texto:
+            return None
+
+        s = str(texto).strip()
+
+        # 1) Letras + separador opcional + dígitos
+        m = re.search(r'([A-Za-z]{1,10})[\._\-\s]*([0-9]{4,12})', s)
+        if m:
+            return (m.group(1) + m.group(2)).upper()
+
+        # 2) Apenas dígitos
+        m = re.search(r'([0-9]{4,12})', s)
+        if m:
+            return m.group(1)
+
+        # 3) Fallback final
+        return s.upper()
+
+    def obter_matricula_remota(self) -> str:
+        """
+        Matrícula do ambiente remoto/Windows.
+        Prioriza variável de ambiente MATRICULA_REMOTA, se existir;
+        caso contrário, tenta extrair do username do Windows.
+        """
+        matricula_env = os.environ.get("MATRICULA_REMOTA")
+        if matricula_env and str(matricula_env).strip():
+            return self.extrair_matricula_com_iniciais(str(matricula_env).strip())
+
+        user_win = self.obter_usuario_windows()
+        return self.extrair_matricula_com_iniciais(user_win)
+
+    def obter_matricula_sap(self) -> str:
+        """
+        Matrícula do SAP.
+        Prioriza variável de ambiente MATRICULA_SAP, se existir;
+        caso contrário, tenta extrair do session.Info.User.
+        """
+        matricula_env = os.environ.get("MATRICULA_SAP")
+        if matricula_env and str(matricula_env).strip():
+            return self.extrair_matricula_com_iniciais(str(matricula_env).strip())
+
+        user_sap = self.obter_usuario_sap()
+        return self.extrair_matricula_com_iniciais(user_sap)
+
+    # =========================
+    # LOG MMGD_ATUALIZACAO
+    # =========================
+    def registrar_atualizacao(self, status: str, detalhe: str = None):
+        """
+        Registra execução na tabela CLB356379.MMGD_ATUALIZACAO
+        com NOME = MMGD_LIBERACAO_ERCHO_GD1 e RPA = 04_liberacoes_ercho.py
+
+        Colunas atuais da tabela:
+        (NOME, DATA, HORA, RPA, STATUS, MATRICULA_REMOTA, MATRICULA_SAP)
+        """
+        try:
+            agora = datetime.now()
+            data_str = agora.strftime("%Y-%m-%d")
+            hora_str = agora.strftime("%H:%M:%S")
+
+            # Status padrão: SUCESSO / ERRO
+            status_final = status if status else "ERRO"
+
+            if detalhe:
+                # Limita detalhe para não estourar VARCHAR(255)
+                detalhe = str(detalhe)
+                if len(detalhe) > 180:
+                    detalhe = detalhe[:180] + "..."
+
+                status_final = f"{status_final} - {detalhe}"
+
+                # Garante não exceder 255
+                if len(status_final) > 255:
+                    status_final = status_final[:255]
+
+            query = text("""
+                INSERT INTO CLB356379.MMGD_ATUALIZACAO
+                    (NOME, DATA, HORA, RPA, STATUS, MATRICULA_REMOTA, MATRICULA_SAP)
+                VALUES
+                    (:nome, :data, :hora, :rpa, :status, :matricula_remota, :matricula_sap)
+            """)
+
+            with self.hana_conn.begin() as conn:
+                conn.execute(query, {
+                    "nome": self.nome_log,
+                    "data": data_str,
+                    "hora": hora_str,
+                    "rpa": self.rpa_log,
+                    "status": status_final,
+                    "matricula_remota": self.matricula_remota,
+                    "matricula_sap": self.matricula_sap
+                })
+
+            self.print_message(
+                f"[INFO] Atualização registrada em MMGD_ATUALIZACAO: "
+                f"NOME={self.nome_log} | RPA={self.rpa_log} | "
+                f"MATRICULA_REMOTA={self.matricula_remota} | MATRICULA_SAP={self.matricula_sap} | "
+                f"STATUS={status_final}",
+                "blue"
+            )
+        except Exception as e:
+            self.print_message(f"[AVISO] Falha ao registrar MMGD_ATUALIZACAO: {e}", "yellow")
+
+    def delete_hana_table(self):
+        """
+        Remove registros da última data encontrada (DATA_LIBERACAO)
+        """
+        try:
+            with self.hana_conn.connect() as conn:
+                select_query = """
+                    SELECT MAX(DATA_LIBERACAO) AS MAX_DATE
+                    FROM CLB356379.MMGD_LIBERACAO_ERCHO_GD1
+                """
+                result = conn.execute(text(select_query)).fetchone()
+                most_recent_date = result[0]
+
+                if most_recent_date:
+                    formatted_date = (
+                        most_recent_date.strftime('%Y-%m-%d')
+                        if hasattr(most_recent_date, 'strftime')
+                        else str(most_recent_date)
+                    )
+                    self.print_message(f"[INFO] Data mais recente encontrada: {formatted_date}", "blue")
+
+                    delete_query = f"""
+                        DELETE FROM CLB356379.MMGD_LIBERACAO_ERCHO_GD1
+                        WHERE DATA_LIBERACAO = '{formatted_date}'
+                    """
+                    conn.execute(text(delete_query))
+                    self.print_message(f"[INFO] Registros com data {formatted_date} excluídos com sucesso.", "green")
+                    return most_recent_date
+
+                self.print_message("[INFO] Nenhuma data encontrada na tabela.", "yellow")
+                return None
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao manipular dados da tabela: {e}", "red")
+            return None
+
+    def delete_file(self, file_path_ercho):
+        try:
+            if os.path.exists(file_path_ercho):
+                os.remove(file_path_ercho)
+                self.print_message(f"[INFO] Arquivo {file_path_ercho} excluído com sucesso.", "blue")
+            else:
+                self.print_message(f"[ERRO] Arquivo {file_path_ercho} não encontrado.", "red")
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao excluir o arquivo {file_path_ercho}: {e}", "red")
+
+    def run_sap_script(self, target_date) -> bool:
+        """
+        Executa extração no SAP e grava mmgd_ercho_gd1.txt
+        Retorna True se executou sem exceção, False caso contrário.
+        """
+        try:
+            file_path_ercho = r"C:\MMGD\database\entrada\sap\mmgd_ercho_gd1.txt"
+            self.delete_file(file_path_ercho)
+
+            date_str = target_date.strftime("%d%m%Y")
+            self.print_message(f"[INFO] Extraindo dados para a data: {date_str}", "blue")
+
+            # ==========================================================
+            # MODIFICAÇÃO (3): aguarda SAP ficar pronto antes do maximize/sendVKey
+            # ==========================================================
+            if not self.wait_ready(60):
+                self.print_message("[ERRO] Sessão SAP não ficou pronta a tempo (timeout).", "red")
+                return False
+
+            session = self.session
+
+            session.findById("wnd[0]").maximize()
+            session.findById("wnd[0]/tbar[0]/okcd").text = "/NSE16N"
+            session.findById("wnd[0]").sendVKey(0)
+            session.findById("wnd[0]/usr/ctxtGD-TAB").text = "ERCHO"
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/ctxtGD-VARIANT").text = "/ERCHO_ST"  # MMGD_LIBERACAO_ERCHO_GD1
+            session.findById("wnd[0]/usr/ctxtGD-VARIANT").setFocus()
+            session.findById("wnd[0]/usr/ctxtGD-VARIANT").caretPosition = 9
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/txtGD-MAX_LINES").text = ""
+            session.findById("wnd[0]/usr/txtGD-MAX_LINES").setFocus()
+            session.findById("wnd[0]/usr/txtGD-MAX_LINES").caretPosition = 0
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-LOW[2,5]").text = date_str
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-HIGH[3,5]").text = date_str
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-HIGH[3,5]").setFocus()
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-HIGH[3,5]").caretPosition = 8
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+
+            session.findById("wnd[0]/usr/cntlRESULT_LIST/shellcont/shell").pressToolbarContextButton("&MB_EXPORT")
+            session.findById("wnd[0]/usr/cntlRESULT_LIST/shellcont/shell").selectContextMenuItem("&PC")
+
+            session.findById(
+                "wnd[1]/usr/subSUBSCREEN_STEPLOOP:SAPLSPO5:0150/sub:SAPLSPO5:0150/radSPOPLI-SELFLAG[1,0]"
+            ).select()
+            session.findById(
+                "wnd[1]/usr/subSUBSCREEN_STEPLOOP:SAPLSPO5:0150/sub:SAPLSPO5:0150/radSPOPLI-SELFLAG[1,0]"
+            ).setFocus()
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            session.findById("wnd[1]/usr/ctxtDY_PATH").text = r"C:\\MMGD\\database\\entrada\\sap\\"
+            session.findById("wnd[1]/usr/ctxtDY_FILENAME").text = "mmgd_ercho_gd1.txt"
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").text = "4110"
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").setFocus()
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").caretPosition = 4
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            return True
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao executar o script SAP: {e}", "red")
+            return False
+
+    def import_to_hana(self, file_path_ercho) -> bool:
+        """
+        Importa mmgd_ercho_gd1.txt para HANA.
+        Retorna True se importou com sucesso, False se deu erro.
+        """
+        try:
+            if not os.path.exists(file_path_ercho):
+                self.print_message(f"[ERRO] Arquivo {file_path_ercho} não encontrado para importação.", "red")
+                return False
+
+            df = pd.read_csv(file_path_ercho, sep='\t', skiprows=3, header=None)
+            df = df.iloc[:, 1:]
+            df.columns = ["DOC_CALCULO", "NE", "VALIDACAO", "ANOMALIA_MANUAL", "DATA_LIBERACAO", "MATRICULA", "DESVIO"]
+
+            df = df[df["DOC_CALCULO"].notna() & (df["DOC_CALCULO"].astype(str).str.strip() != "Nº doc.cálc.")]
+
+            def convert_date(value):
+                if pd.notna(value) and str(value).strip() != "":
+                    try:
+                        return pd.to_datetime(value, format="%d.%m.%Y").strftime("%Y-%m-%d")
+                    except ValueError:
+                        return None
+                return None
+
+            df["DATA_LIBERACAO"] = df["DATA_LIBERACAO"].apply(convert_date)
+
+            if not df.empty:
+                df.to_sql('MMGD_LIBERACAO_ERCHO_GD1', self.hana_conn, schema='CLB356379', if_exists='append', index=False)
+                self.print_message("[SUCESSO] Dados importados para a tabela MMGD_LIBERACAO_ERCHO_GD1.", "green")
+                return True
+            else:
+                self.print_message("[AVISO] Nenhuma linha válida para importação.", "yellow")
+                return True  # vazio não é necessariamente erro
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao importar dados para o HANA: {e}", "red")
+            return False
+
+    def print_message(self, message, color):
+        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # Mantive o formato atual para não quebrar seu padrão de logs
+        print(f"\n{current_time} - {(message, color)}\n")
+
+    def process_data(self):
+        """
+        Fluxo principal do ERCHO:
+          - Apaga arquivo
+          - Apaga registros do último dia na tabela
+          - Para cada dia, executa SAP e importa
+          - Ao final, registra MMGD_ATUALIZACAO com SUCESSO/ERRO
+        """
+        file_path_ercho = r"C:\MMGD\database\entrada\sap\mmgd_ercho_gd1.txt"
+        overall_ok = True
+
+        try:
+            self.delete_file(file_path_ercho)
+
+            most_recent_date = self.delete_hana_table()
+            if most_recent_date is None:
+                start_date = datetime.today().date() - timedelta(days=1)
+            else:
+                if hasattr(most_recent_date, 'date'):
+                    start_date = most_recent_date.date()
+                else:
+                    start_date = most_recent_date
+
+            today = datetime.today().date()
+            current_date = start_date
+
+            while current_date <= today:
+                ok_sap = self.run_sap_script(current_date)
+                ok_imp = self.import_to_hana(file_path_ercho)
+
+                if not ok_sap or not ok_imp:
+                    overall_ok = False
+
+                current_date += timedelta(days=1)
+
+            if overall_ok:
+                self.print_message("[SUCESSO] Processo Finalizado!", "green")
+                self.registrar_atualizacao("SUCESSO")
+            else:
+                self.print_message("[AVISO] Processo finalizado com falhas em alguma etapa.", "yellow")
+                self.registrar_atualizacao("ERRO", "Falha em SAP/Import em algum dia")
+
+        except Exception as e:
+            overall_ok = False
+            self.print_message(f"[ERRO] Erro durante o processo: {e}", "red")
+            self.registrar_atualizacao("ERRO", str(e))
+
+
+def main():
+    try:
+        load_dotenv(r'C:\CLB342609\acessos\acesso.txt')
+
+        host = os.getenv('HOST')
+        user = os.getenv('USER')
+        port = os.getenv('PORT')
+        password = os.getenv('PASSWORD')
+        database = os.getenv('DATABASE')
+
+        sap_automation = SAPAutomation(host=host, user=user, port=port, password=password, database=database)
+        sap_automation.process_data()
+
+    except Exception as e:
+        print(f"{('[ERRO] Erro durante o processo:', 'red')} {e}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+#C:\MMGD\scripts\18_ApiLiberacao\GD1\06_historico_liberacao.py
+import warnings
+import os
+import time
+import win32com.client as w32
+import pandas as pd
+import numpy as np
+from sqlalchemy import create_engine, text
+from datetime import datetime
+from colorama import init
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+
+class SAPAutomation:
+    def __init__(self, host, user, port, password, database):
+        self.hana_conn = create_engine(f'hana://{user}:{password}@{host}:{port}/{database}')
+
+    def log(self, msg):
+        print(f"\n{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - {msg}\n")
+
+    def call_procedures(self, procedures, retries=2, wait_seconds=5, stop_on_failure=True):
+        """
+        Executa uma lista de procedures no HANA, em sequência.
+
+        Args:
+            procedures (list[str]): lista de procedures (apenas nome, ex: 'CLB356379.SP_XYZ')
+            retries (int): quantas tentativas em caso de falha por procedure
+            wait_seconds (int): tempo de espera entre tentativas
+            stop_on_failure (bool): se True, para no primeiro erro; se False, tenta executar as demais
+
+        Returns:
+            bool: True se todas executaram com sucesso; False caso alguma falhe (ou várias, se stop_on_failure=False)
+        """
+        all_ok = True
+
+        for proc in procedures:
+            sql_call = f"CALL {proc}()"
+
+            ok = False
+            for attempt in range(1, retries + 1):
+                try:
+                    self.log(f"[INFO] Executando procedure (tentativa {attempt}/{retries}) -> {sql_call}")
+
+                    # begin() faz commit automático se executar sem erro
+                    with self.hana_conn.begin() as conn:
+                        conn.execute(text(sql_call))
+
+                    self.log(f"[SUCESSO] Procedure executada com sucesso: {proc}")
+                    ok = True
+                    break
+
+                except Exception as e:
+                    self.log(f"[ERRO] Falha ao executar {proc}: {e}")
+
+                    import traceback
+                    self.log(f"[TRACEBACK]\n{traceback.format_exc()}")
+
+                    if attempt < retries:
+                        self.log(f"[INFO] Aguardando {wait_seconds}s para tentar novamente...")
+                        time.sleep(wait_seconds)
+
+            if not ok:
+                all_ok = False
+                self.log(f"[ERRO] Procedure falhou após {retries} tentativas: {proc}")
+
+                if stop_on_failure:
+                    self.log("[INFO] stop_on_failure=True -> interrompendo execução das próximas procedures.")
+                    return False
+                else:
+                    self.log("[INFO] stop_on_failure=False -> continuando para a próxima procedure...")
+
+        return all_ok
+
+
+def main():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(r"C:\CLB342609\acessos\acesso.txt")
+
+        host = os.getenv("HOST")
+        user = os.getenv("USER")
+        port = os.getenv("PORT")
+        password = os.getenv("PASSWORD")
+        database = os.getenv("DATABASE")
+
+        if not all([host, user, port, password, database]):
+            print("\n[ERRO] Falta alguma variável de ambiente (HOST/USER/PORT/PASSWORD/DATABASE)\n")
+            return
+
+        sap_automation = SAPAutomation(host=host, user=user, port=port, password=password, database=database)
+
+        # ✅ Lista de procedures na ordem solicitada
+        procedures_to_run = [
+            "CLB356379.SP_MMGD_14_LB_GD1_STATUS"
+        ]
+
+        # ✅ Executa todas as procedures (com retry)
+        ok = sap_automation.call_procedures(
+            procedures=procedures_to_run,
+            retries=2,
+            wait_seconds=5,
+            stop_on_failure=True  # se quiser continuar mesmo com erro, troque para False
+        )
+
+        if ok:
+            print("\n[SUCESSO] Processo finalizado!\n")
+        else:
+            print("\n[ERRO] Processo finalizado com falha em uma ou mais procedures.\n")
+
+    except Exception as e:
+        print(f"\n[ERRO] Erro durante o processo: {e}\n")
+        import traceback
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+#C:\MMGD\scripts\18_ApiLiberacao\GD2\01_ercho_liberacao.py
+import warnings
+import os
+import re
+import getpass
+import win32com.client as w32
+import pandas as pd
+from sqlalchemy import create_engine, text
+from datetime import datetime, timedelta
+from colorama import init
+from dotenv import load_dotenv
+import time  # MODIFICAÇÃO: já usava datetime/timedelta, mas faltava time para wait_ready()
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+class SAPAutomation:
+    def __init__(self, host, user, port, password, database):
+        self.hana_conn = create_engine(f'hana://{user}:{password}@{host}:{port}/{database}')
+        self.session = self.sap_connect()
+
+        # Fixos solicitados para o log MMGD_ATUALIZACAO
+        self.nome_log = "MMGD_LIBERACAO_ERCHO"
+        self.rpa_log = "04_liberacoes_ercho.py"
+
+        # NOVO: identifica matrículas separadas (Remota e SAP)
+        self.matricula_remota = self.obter_matricula_remota()
+        self.matricula_sap = self.obter_matricula_sap()
+
+    # ==========================================================
+    # MODIFICAÇÃO (1): sap_connect agora usa SAP_CONNECTION_INDEX / SAP_SESSION_INDEX
+    # enviados pelo executor paralelo + espera a sessão ficar pronta
+    # ==========================================================
+    def sap_connect(self):
+        SapGuiAuto = w32.GetObject("SAPGUI")
+        application = SapGuiAuto.GetScriptingEngine  # propriedade
+
+        conn_i = int(os.getenv("SAP_CONNECTION_INDEX", "0"))
+        sess_i = int(os.getenv("SAP_SESSION_INDEX", "0"))
+
+        connection = application.Children(conn_i)
+        session = connection.Children(sess_i)
+
+        # Espera a sessão ficar pronta para evitar COM error
+        end = time.time() + 30
+        while time.time() < end:
+            try:
+                if not session.Busy:
+                    # toque leve para validar que wnd[0] responde
+                    session.findById("wnd[0]").Text
+                    return session
+            except Exception:
+                pass
+            time.sleep(0.2)
+
+        return session
+
+    # ==========================================================
+    # MODIFICAÇÃO (2): helper para aguardar SAP "pronto"
+    # Evita: (-2147483638, 'The data necessary to complete this operation is not yet available.')
+    # ==========================================================
+    def wait_ready(self, timeout=60):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                if not self.session.Busy:
+                    self.session.findById("wnd[0]").Text
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.2)
+        return False
+
+    # =========================
+    # IDENTIFICAÇÃO DO EXECUTOR (REMOTO/VDI + SAP)
+    # =========================
+    def obter_usuario_windows(self) -> str:
+        """
+        Retorna o usuário do Windows no ambiente remoto (Benep/Citrix/VDI).
+        Tenta múltiplas formas para ser resiliente.
+        """
+        try:
+            return os.getlogin()
+        except Exception:
+            pass
+
+        try:
+            return getpass.getuser()
+        except Exception:
+            pass
+
+        return os.environ.get("USERNAME") or os.environ.get("USER") or "DESCONHECIDO"
+
+    def obter_usuario_sap(self) -> str:
+        """
+        Retorna o usuário logado no SAP (se disponível via SAP GUI Scripting).
+        """
+        try:
+            return getattr(self.session.Info, "User", None) or "DESCONHECIDO"
+        except Exception:
+            return "DESCONHECIDO"
+
+    def extrair_matricula_com_iniciais(self, texto: str) -> str:
+        """
+        Extrai matrícula preservando iniciais/prefixo (letras) e colocando em MAIÚSCULO.
+        """
+        if not texto:
+            return None
+
+        s = str(texto).strip()
+
+        # 1) Letras + separador opcional + dígitos
+        m = re.search(r'([A-Za-z]{1,10})[\._\-\s]*([0-9]{4,12})', s)
+        if m:
+            return (m.group(1) + m.group(2)).upper()
+
+        # 2) Apenas dígitos
+        m = re.search(r'([0-9]{4,12})', s)
+        if m:
+            return m.group(1)
+
+        # 3) Fallback final
+        return s.upper()
+
+    def obter_matricula_remota(self) -> str:
+        """
+        Matrícula do ambiente remoto/Windows.
+        Prioriza variável de ambiente MATRICULA_REMOTA, se existir;
+        caso contrário, tenta extrair do username do Windows.
+        """
+        matricula_env = os.environ.get("MATRICULA_REMOTA")
+        if matricula_env and str(matricula_env).strip():
+            return self.extrair_matricula_com_iniciais(str(matricula_env).strip())
+
+        user_win = self.obter_usuario_windows()
+        return self.extrair_matricula_com_iniciais(user_win)
+
+    def obter_matricula_sap(self) -> str:
+        """
+        Matrícula do SAP.
+        Prioriza variável de ambiente MATRICULA_SAP, se existir;
+        caso contrário, tenta extrair do session.Info.User.
+        """
+        matricula_env = os.environ.get("MATRICULA_SAP")
+        if matricula_env and str(matricula_env).strip():
+            return self.extrair_matricula_com_iniciais(str(matricula_env).strip())
+
+        user_sap = self.obter_usuario_sap()
+        return self.extrair_matricula_com_iniciais(user_sap)
+
+    # =========================
+    # LOG MMGD_ATUALIZACAO
+    # =========================
+    def registrar_atualizacao(self, status: str, detalhe: str = None):
+        """
+        Registra execução na tabela CLB356379.MMGD_ATUALIZACAO
+        com NOME = MMGD_LIBERACAO_ERCHO e RPA = 04_liberacoes_ercho.py
+
+        Colunas atuais da tabela:
+        (NOME, DATA, HORA, RPA, STATUS, MATRICULA_REMOTA, MATRICULA_SAP)
+        """
+        try:
+            agora = datetime.now()
+            data_str = agora.strftime("%Y-%m-%d")
+            hora_str = agora.strftime("%H:%M:%S")
+
+            # Status padrão: SUCESSO / ERRO
+            status_final = status if status else "ERRO"
+
+            if detalhe:
+                # Limita detalhe para não estourar VARCHAR(255)
+                detalhe = str(detalhe)
+                if len(detalhe) > 180:
+                    detalhe = detalhe[:180] + "..."
+
+                status_final = f"{status_final} - {detalhe}"
+
+                # Garante não exceder 255
+                if len(status_final) > 255:
+                    status_final = status_final[:255]
+
+            query = text("""
+                INSERT INTO CLB356379.MMGD_ATUALIZACAO
+                    (NOME, DATA, HORA, RPA, STATUS, MATRICULA_REMOTA, MATRICULA_SAP)
+                VALUES
+                    (:nome, :data, :hora, :rpa, :status, :matricula_remota, :matricula_sap)
+            """)
+
+            with self.hana_conn.begin() as conn:
+                conn.execute(query, {
+                    "nome": self.nome_log,
+                    "data": data_str,
+                    "hora": hora_str,
+                    "rpa": self.rpa_log,
+                    "status": status_final,
+                    "matricula_remota": self.matricula_remota,
+                    "matricula_sap": self.matricula_sap
+                })
+
+            self.print_message(
+                f"[INFO] Atualização registrada em MMGD_ATUALIZACAO: "
+                f"NOME={self.nome_log} | RPA={self.rpa_log} | "
+                f"MATRICULA_REMOTA={self.matricula_remota} | MATRICULA_SAP={self.matricula_sap} | "
+                f"STATUS={status_final}",
+                "blue"
+            )
+        except Exception as e:
+            self.print_message(f"[AVISO] Falha ao registrar MMGD_ATUALIZACAO: {e}", "yellow")
+
+    def delete_hana_table(self):
+        """
+        Remove registros da última data encontrada (DATA_LIBERACAO)
+        """
+        try:
+            with self.hana_conn.connect() as conn:
+                select_query = """
+                    SELECT MAX(DATA_LIBERACAO) AS MAX_DATE
+                    FROM CLB356379.MMGD_LIBERACAO_ERCHO
+                """
+                result = conn.execute(text(select_query)).fetchone()
+                most_recent_date = result[0]
+
+                if most_recent_date:
+                    formatted_date = (
+                        most_recent_date.strftime('%Y-%m-%d')
+                        if hasattr(most_recent_date, 'strftime')
+                        else str(most_recent_date)
+                    )
+                    self.print_message(f"[INFO] Data mais recente encontrada: {formatted_date}", "blue")
+
+                    delete_query = f"""
+                        DELETE FROM CLB356379.MMGD_LIBERACAO_ERCHO
+                        WHERE DATA_LIBERACAO = '{formatted_date}'
+                    """
+                    conn.execute(text(delete_query))
+                    self.print_message(f"[INFO] Registros com data {formatted_date} excluídos com sucesso.", "green")
+                    return most_recent_date
+
+                self.print_message("[INFO] Nenhuma data encontrada na tabela.", "yellow")
+                return None
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao manipular dados da tabela: {e}", "red")
+            return None
+
+    def delete_file(self, file_path_ercho):
+        try:
+            if os.path.exists(file_path_ercho):
+                os.remove(file_path_ercho)
+                self.print_message(f"[INFO] Arquivo {file_path_ercho} excluído com sucesso.", "blue")
+            else:
+                self.print_message(f"[ERRO] Arquivo {file_path_ercho} não encontrado.", "red")
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao excluir o arquivo {file_path_ercho}: {e}", "red")
+
+    def run_sap_script(self, target_date) -> bool:
+        """
+        Executa extração no SAP e grava mmgd_ercho.txt
+        Retorna True se executou sem exceção, False caso contrário.
+        """
+        try:
+            file_path_ercho = r"C:\MMGD\database\entrada\sap\mmgd_ercho.txt"
+            self.delete_file(file_path_ercho)
+
+            date_str = target_date.strftime("%d%m%Y")
+            self.print_message(f"[INFO] Extraindo dados para a data: {date_str}", "blue")
+
+            # ==========================================================
+            # MODIFICAÇÃO (3): aguarda SAP ficar pronto antes do maximize/sendVKey
+            # ==========================================================
+            if not self.wait_ready(60):
+                self.print_message("[ERRO] Sessão SAP não ficou pronta a tempo (timeout).", "red")
+                return False
+
+            session = self.session
+
+            session.findById("wnd[0]").maximize()
+            session.findById("wnd[0]/tbar[0]/okcd").text = "/NSE16N"
+            session.findById("wnd[0]").sendVKey(0)
+            session.findById("wnd[0]/usr/ctxtGD-TAB").text = "ERCHO"
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/ctxtGD-VARIANT").text = "/ERCHO_ST"  # MMGD_LIBERACAO_ERCHO
+            session.findById("wnd[0]/usr/ctxtGD-VARIANT").setFocus()
+            session.findById("wnd[0]/usr/ctxtGD-VARIANT").caretPosition = 9
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/txtGD-MAX_LINES").text = ""
+            session.findById("wnd[0]/usr/txtGD-MAX_LINES").setFocus()
+            session.findById("wnd[0]/usr/txtGD-MAX_LINES").caretPosition = 0
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-LOW[2,5]").text = date_str
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-HIGH[3,5]").text = date_str
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-HIGH[3,5]").setFocus()
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-HIGH[3,5]").caretPosition = 8
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+
+            session.findById("wnd[0]/usr/cntlRESULT_LIST/shellcont/shell").pressToolbarContextButton("&MB_EXPORT")
+            session.findById("wnd[0]/usr/cntlRESULT_LIST/shellcont/shell").selectContextMenuItem("&PC")
+
+            session.findById(
+                "wnd[1]/usr/subSUBSCREEN_STEPLOOP:SAPLSPO5:0150/sub:SAPLSPO5:0150/radSPOPLI-SELFLAG[1,0]"
+            ).select()
+            session.findById(
+                "wnd[1]/usr/subSUBSCREEN_STEPLOOP:SAPLSPO5:0150/sub:SAPLSPO5:0150/radSPOPLI-SELFLAG[1,0]"
+            ).setFocus()
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            session.findById("wnd[1]/usr/ctxtDY_PATH").text = r"C:\\MMGD\\database\\entrada\\sap\\"
+            session.findById("wnd[1]/usr/ctxtDY_FILENAME").text = "mmgd_ercho.txt"
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").text = "4110"
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").setFocus()
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").caretPosition = 4
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            return True
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao executar o script SAP: {e}", "red")
+            return False
+
+    def import_to_hana(self, file_path_ercho) -> bool:
+        """
+        Importa mmgd_ercho.txt para HANA.
+        Retorna True se importou com sucesso, False se deu erro.
+        """
+        try:
+            if not os.path.exists(file_path_ercho):
+                self.print_message(f"[ERRO] Arquivo {file_path_ercho} não encontrado para importação.", "red")
+                return False
+
+            df = pd.read_csv(file_path_ercho, sep='\t', skiprows=3, header=None)
+            df = df.iloc[:, 1:]
+            df.columns = ["DOC_CALCULO", "NE", "VALIDACAO", "ANOMALIA_MANUAL", "DATA_LIBERACAO", "MATRICULA", "DESVIO"]
+
+            df = df[df["DOC_CALCULO"].notna() & (df["DOC_CALCULO"].astype(str).str.strip() != "Nº doc.cálc.")]
+
+            def convert_date(value):
+                if pd.notna(value) and str(value).strip() != "":
+                    try:
+                        return pd.to_datetime(value, format="%d.%m.%Y").strftime("%Y-%m-%d")
+                    except ValueError:
+                        return None
+                return None
+
+            df["DATA_LIBERACAO"] = df["DATA_LIBERACAO"].apply(convert_date)
+
+            if not df.empty:
+                df.to_sql('MMGD_LIBERACAO_ERCHO', self.hana_conn, schema='CLB356379', if_exists='append', index=False)
+                self.print_message("[SUCESSO] Dados importados para a tabela MMGD_LIBERACAO_ERCHO.", "green")
+                return True
+            else:
+                self.print_message("[AVISO] Nenhuma linha válida para importação.", "yellow")
+                return True  # vazio não é necessariamente erro
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao importar dados para o HANA: {e}", "red")
+            return False
+
+    def print_message(self, message, color):
+        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # Mantive o formato atual para não quebrar seu padrão de logs
+        print(f"\n{current_time} - {(message, color)}\n")
+
+    def process_data(self):
+        """
+        Fluxo principal do ERCHO:
+          - Apaga arquivo
+          - Apaga registros do último dia na tabela
+          - Para cada dia, executa SAP e importa
+          - Ao final, registra MMGD_ATUALIZACAO com SUCESSO/ERRO
+        """
+        file_path_ercho = r"C:\MMGD\database\entrada\sap\mmgd_ercho.txt"
+        overall_ok = True
+
+        try:
+            self.delete_file(file_path_ercho)
+
+            most_recent_date = self.delete_hana_table()
+            if most_recent_date is None:
+                start_date = datetime.today().date() - timedelta(days=1)
+            else:
+                if hasattr(most_recent_date, 'date'):
+                    start_date = most_recent_date.date()
+                else:
+                    start_date = most_recent_date
+
+            today = datetime.today().date()
+            current_date = start_date
+
+            while current_date <= today:
+                ok_sap = self.run_sap_script(current_date)
+                ok_imp = self.import_to_hana(file_path_ercho)
+
+                if not ok_sap or not ok_imp:
+                    overall_ok = False
+
+                current_date += timedelta(days=1)
+
+            if overall_ok:
+                self.print_message("[SUCESSO] Processo Finalizado!", "green")
+                self.registrar_atualizacao("SUCESSO")
+            else:
+                self.print_message("[AVISO] Processo finalizado com falhas em alguma etapa.", "yellow")
+                self.registrar_atualizacao("ERRO", "Falha em SAP/Import em algum dia")
+
+        except Exception as e:
+            overall_ok = False
+            self.print_message(f"[ERRO] Erro durante o processo: {e}", "red")
+            self.registrar_atualizacao("ERRO", str(e))
+
+
+def main():
+    try:
+        load_dotenv(r'C:\CLB342609\acessos\acesso.txt')
+
+        host = os.getenv('HOST')
+        user = os.getenv('USER')
+        port = os.getenv('PORT')
+        password = os.getenv('PASSWORD')
+        database = os.getenv('DATABASE')
+
+        sap_automation = SAPAutomation(host=host, user=user, port=port, password=password, database=database)
+        sap_automation.process_data()
+
+    except Exception as e:
+        print(f"{('[ERRO] Erro durante o processo:', 'red')} {e}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+#C:\MMGD\scripts\18_ApiLiberacao\GD2\02_gerar_base_liberacao.py
+import warnings
+import os
+import time
+import io
+import math
+import pandas as pd
+from sqlalchemy import create_engine, text
+from datetime import datetime
+from colorama import init
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+
+def fix_mojibake(value: str) -> str:
+    if not isinstance(value, str):
+        return value
+    if any(ch in value for ch in ("Ã", "Â", " ", "ƒ", "‡")):
+        try:
+            return value.encode("cp1252").decode("utf-8")
+        except Exception:
+            return value
+    return value
+
+
+class SAPAutomation:
+    # ✅ pasta de saída (pendente) solicitada
+    OUTPUT_DIR_DEFAULT = r"C:\MMGD\database\entrada\liberacao\GD2\Pendente"
+
+    def __init__(self, host, user, port, password, database):
+        self.hana_conn = create_engine(f"hana://{user}:{password}@{host}:{port}/{database}")
+
+    def log(self, msg):
+        print(f"\n{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - {msg}\n")
+
+    # ✅ Limpa pasta (exclui arquivos existentes)
+    def limpar_pasta(self, folder_path: str):
+        os.makedirs(folder_path, exist_ok=True)
+
+        removidos = 0
+        erros = 0
+
+        for nome in os.listdir(folder_path):
+            caminho = os.path.join(folder_path, nome)
+            if os.path.isfile(caminho):
+                try:
+                    os.remove(caminho)
+                    removidos += 1
+                except Exception:
+                    erros += 1
+
+        self.log(f"[INFO] Pasta limpa: {folder_path} | Arquivos removidos: {removidos} | Erros: {erros}")
+        return True
+
+    # ✅ NOVA: Gera TXT em lotes (10.000 linhas por arquivo) na pasta Pendente
+    def export_base_liberacao_txt_em_lotes(
+        self,
+        output_dir=OUTPUT_DIR_DEFAULT,
+        prefix="liberar_doc",
+        chunk_size=10000,   # ✅ 10 mil por arquivo
+        retries=2,
+        wait_seconds=5,
+        limpar_output_dir=True
+    ):
+        """
+        Gera N arquivos TXT (1 coluna: CONTA_CONTRATO) em lotes de 10.000 linhas.
+
+        Ex.: 25.500 -> 3 arquivos (10.000 + 10.000 + 5.500)
+
+        Salva em:
+            C:\\MMGD\\database\\entrada\\liberacao\\Pendente
+
+        Arquivos:
+            liberar_doc_01.txt, liberar_doc_02.txt, ...
+        """
+
+        sql_query = 'SELECT DISTINCT CONTA_CONTRATO FROM CLB356379.MMGD_24_LIBERACAO_PENDENTE mbe'
+
+        os.makedirs(output_dir, exist_ok=True)
+
+        # ✅ (opcional) limpa pasta Pendente antes de gerar (recomendado)
+        if limpar_output_dir:
+            self.limpar_pasta(output_dir)
+
+        for attempt in range(1, retries + 1):
+            try:
+                self.log(f"[INFO] Executando consulta (tentativa {attempt}/{retries}) -> {sql_query}")
+
+                with self.hana_conn.connect() as conn:
+                    df_raw = pd.read_sql_query(text(sql_query), conn)
+
+                self.log(f"[INFO] Consulta OK. Linhas retornadas: {len(df_raw):,} | Colunas: {len(df_raw.columns)}")
+
+                df_final = df_raw
+
+                # Caso venha uma única coluna com blob (ex.: conteúdo com '|')
+                if len(df_raw.columns) == 1:
+                    col = df_raw.columns[0]
+                    text_blob = "\n".join(df_raw[col].astype(str).tolist())
+
+                    if "|" in text_blob:
+                        df_final = pd.read_csv(
+                            io.StringIO(text_blob),
+                            sep="|",
+                            dtype=str,
+                            keep_default_na=False
+                        )
+
+                # corrige caracteres quebrados
+                for c in df_final.columns:
+                    df_final[c] = df_final[c].astype(str).apply(fix_mojibake)
+
+                # ✅ precisa ser lista de CONTA_CONTRATO (1 coluna)
+                if len(df_final.columns) != 1:
+                    cols_up = [str(c).strip().upper() for c in df_final.columns]
+                    if "CONTA_CONTRATO" in cols_up:
+                        idx = cols_up.index("CONTA_CONTRATO")
+                        df_final = df_final.iloc[:, [idx]]
+                    else:
+                        raise RuntimeError(
+                            f"Esperado 1 coluna (CONTA_CONTRATO). Colunas encontradas: {list(df_final.columns)}"
+                        )
+
+                col = df_final.columns[0]
+                lines = df_final[col].astype(str).tolist()
+
+                # limpa valores vazios
+                lines = [str(x).strip() for x in lines if x is not None and str(x).strip() != ""]
+                total = len(lines)
+
+                if total == 0:
+                    self.log("[WARNING] Nenhuma linha válida encontrada para exportação (CONTA_CONTRATO vazio).")
+                    return True
+
+                n_files = math.ceil(total / int(chunk_size))
+                digits = max(2, len(str(n_files)))  # liberar_doc_01...
+
+                self.log(f"[INFO] Gerando arquivos em lotes: {chunk_size} linhas | Total: {total} | Arquivos: {n_files}")
+
+                for i in range(n_files):
+                    start = i * chunk_size
+                    end = min(start + chunk_size, total)
+                    lote = lines[start:end]
+
+                    nome_arquivo = f"{prefix}_{str(i + 1).zfill(digits)}.txt"
+                    output_path = os.path.join(output_dir, nome_arquivo)
+
+                    with open(output_path, "w", encoding="utf-8", newline="\n") as f:
+                        f.write("\n".join(lote) + ("\n" if lote else ""))
+
+                    self.log(f"[SUCESSO] Arquivo gerado: {output_path} | Linhas: {len(lote)}")
+
+                self.log("[SUCESSO] Todos os arquivos de liberação foram gerados com sucesso!")
+                return True
+
+            except Exception as e:
+                self.log(f"[ERRO] Falha ao consultar/exportar: {e}")
+
+                import traceback
+                self.log(f"[TRACEBACK]\n{traceback.format_exc()}")
+
+                if attempt < retries:
+                    self.log(f"[INFO] Aguardando {wait_seconds}s para tentar novamente...")
+                    time.sleep(wait_seconds)
+
+        self.log("[ERRO] Todas as tentativas falharam.")
+        return False
+
+
+def main():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(r"C:\CLB342609\acessos\acesso.txt")
+
+        host = os.getenv("HOST")
+        user = os.getenv("USER")
+        port = os.getenv("PORT")
+        password = os.getenv("PASSWORD")
+        database = os.getenv("DATABASE")
+
+        if not all([host, user, port, password, database]):
+            print("\n[ERRO] Falta alguma variável de ambiente (HOST/USER/PORT/PASSWORD/DATABASE)\n")
+            return
+
+        sap_automation = SAPAutomation(host=host, user=user, port=port, password=password, database=database)
+
+        ok = sap_automation.export_base_liberacao_txt_em_lotes(
+            output_dir=r"C:\MMGD\database\entrada\liberacao\GD2\Pendente",
+            prefix="liberar_doc",
+            chunk_size=10000,
+            retries=2,
+            wait_seconds=5,
+            limpar_output_dir=True  # ✅ limpa a pasta antes de gerar
+        )
+
+        if ok:
+            print("\n[SUCESSO] Processo finalizado!\n")
+        else:
+            print("\n[ERRO] Processo finalizado com falha na exportação.\n")
+
+    except Exception as e:
+        print(f"\n[ERRO] Erro durante o processo: {e}\n")
+        import traceback
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+#C:\MMGD\scripts\18_ApiLiberacao\GD2\03_liberacao_lsmw.py
+import warnings
+import os
+import time
+import re
+import csv
+from datetime import datetime
+from typing import Tuple, List
+
+import win32com.client as w32
+from sqlalchemy import create_engine
+from termcolor import colored
+from colorama import init
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+
+class SAPAutomation:
+    # -------------------------------------------------------
+    # Diretórios LSMW
+    # -------------------------------------------------------
+    INPUT_DIR     = r"C:\MMGD\database\entrada\liberacao\GD2\Pendente"
+    PROCESSED_DIR = r"C:\MMGD\database\entrada\liberacao\GD2\Concluido"
+
+    ID_STATUS = "wnd[0]/sbar"
+
+    # -------------------------------------------------------
+    # Parâmetros SM37
+    # -------------------------------------------------------
+    SM37_EXPORT_DIR       = r"C:\MMGD\database\entrada\status_lsmw"
+    SM37_EXPORT_FILE      = "base_liberacao.txt"
+    SM37_EXPORT_ENCODING  = "4110"
+
+    JOB_NAME_TARGET       = "LIBERAR_05_3"
+    STATUS_OK             = "CONCL"
+    RECHECK_INTERVAL_SEC  = 30
+    FILE_WAIT_TIMEOUT_SEC = 60
+    FILE_WAIT_POLL_SEC    = 1
+
+    # -------------------------------------------------------
+    def __init__(self, host, user, port, password, database):
+        self.hana_conn = create_engine(f'hana://{user}:{password}@{host}:{port}/{database}')
+        self.session = self.sap_connect()
+
+        self.matricula_sap = self.obter_matricula_sap()
+
+        os.makedirs(self.INPUT_DIR, exist_ok=True)
+        os.makedirs(self.PROCESSED_DIR, exist_ok=True)
+        os.makedirs(self.SM37_EXPORT_DIR, exist_ok=True)
+
+    # -------------------------------------------------------
+    # SAP Connect
+    # -------------------------------------------------------
+    def sap_connect(self):
+        SapGuiAuto = w32.GetObject("SAPGUI")
+        application = SapGuiAuto.GetScriptingEngine
+        connection = application.Children(0)
+        session = connection.Children(0)
+        return session
+
+    # -------------------------------------------------------
+    # Matrícula SAP
+    # -------------------------------------------------------
+    def obter_usuario_sap(self) -> str:
+        try:
+            return getattr(self.session.Info, "User", None) or "DESCONHECIDO"
+        except Exception:
+            return "DESCONHECIDO"
+
+    def extrair_matricula_com_iniciais(self, texto: str) -> str:
+        if not texto:
+            return None
+        s = str(texto).strip()
+        m = re.search(r'([A-Za-z]{1,10})[\._\-\s]*([0-9]{4,12})', s)
+        if m:
+            return (m.group(1) + m.group(2)).upper()
+        m = re.search(r'([0-9]{4,12})', s)
+        if m:
+            return m.group(1)
+        return s.upper()
+
+    def obter_matricula_sap(self) -> str:
+        matricula_env = os.environ.get("MATRICULA_SAP")
+        if matricula_env and str(matricula_env).strip():
+            return self.extrair_matricula_com_iniciais(str(matricula_env).strip())
+        user_sap = self.obter_usuario_sap()
+        return self.extrair_matricula_com_iniciais(user_sap)
+
+    # -------------------------------------------------------
+    # Utilitários gerais
+    # -------------------------------------------------------
+    def print_message(self, message, color="white"):
+        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        print(f"\n{current_time} - {colored(message, color)}\n")
+
+    def debug_status(self):
+        try:
+            title = self.session.findById("wnd[0]").Text
+        except Exception:
+            title = "<sem título>"
+        try:
+            sbar = self.session.findById("wnd[0]/sbar").Text
+        except Exception:
+            sbar = "<sem statusbar>"
+        self.print_message(f"[DEBUG] Tela: {title} | StatusBar: {sbar}", "yellow")
+
+    def wait_for_id(self, id_path, timeout=20, interval=0.3):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                self.session.findById(id_path)
+                return True
+            except Exception:
+                time.sleep(interval)
+        return False
+
+    def is_busy(self):
+        try:
+            return bool(self.session.Busy)
+        except Exception:
+            return False
+
+    def wait_not_busy(self, timeout=3600, interval=0.2):
+        end = time.time() + timeout
+        while time.time() < end:
+            if not self.is_busy():
+                return True
+            time.sleep(interval)
+        return False
+
+    def handle_possible_popup(self):
+        try:
+            popup = self.session.findById("wnd[1]")
+            try:
+                popup.sendVKey(0)
+            except Exception:
+                pass
+            time.sleep(0.2)
+        except Exception:
+            pass
+
+    def get_statusbar_text(self):
+        try:
+            return self.session.findById(self.ID_STATUS).Text
+        except Exception:
+            return ""
+
+    def remove_bom_if_any(self, file_path):
+        if not os.path.exists(file_path):
+            return
+        with open(file_path, "rb") as f:
+            data = f.read()
+        if data.startswith(b"\xef\xbb\xbf"):
+            self.print_message(
+                f"[INFO] BOM detectado em {os.path.basename(file_path)}. Removendo...", "yellow"
+            )
+            with open(file_path, "wb") as f:
+                f.write(data[3:])
+
+    def listar_arquivos_txt(self, folder_path) -> List[str]:
+        if not os.path.exists(folder_path):
+            raise FileNotFoundError(f"Pasta não encontrada: {folder_path}")
+        files = []
+        for fname in os.listdir(folder_path):
+            fpath = os.path.join(folder_path, fname)
+            if os.path.isfile(fpath) and fname.lower().endswith(".txt"):
+                files.append(fpath)
+        files.sort()
+        return files
+
+    def _move_to_processed(self, file_path: str, ok: bool) -> str:
+        os.makedirs(self.PROCESSED_DIR, exist_ok=True)
+        base      = os.path.basename(file_path)
+        name, ext = os.path.splitext(base)
+        suffix    = "OK" if ok else "ERRO"
+        stamp     = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest      = os.path.join(self.PROCESSED_DIR, f"{name}_{suffix}_{stamp}{ext}")
+        os.replace(file_path, dest)
+        return dest
+
+    def _formatar_tempo(self, segundos: float) -> str:
+        segundos = int(round(segundos))
+        h = segundos // 3600
+        m = (segundos % 3600) // 60
+        s = segundos % 60
+        return f"{h:02d}:{m:02d}:{s:02d}"
+
+    def _formatar_dt(self, dt: datetime) -> str:
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    # -------------------------------------------------------
+    # SM37 – helpers
+    # -------------------------------------------------------
+    def _norm(self, s: str) -> str:
+        return (s or "").strip().upper()
+
+    def _norm_status(self, s: str) -> str:
+        s = self._norm(s)
+        s = s.replace(".", "")
+        return s
+
+    def get_export_path(self) -> str:
+        return os.path.join(self.SM37_EXPORT_DIR, self.SM37_EXPORT_FILE)
+
+    def delete_old_export_file(self, retries=5, delay=1.0) -> bool:
+        try:
+            os.makedirs(self.SM37_EXPORT_DIR, exist_ok=True)
+            export_path = self.get_export_path()
+
+            if not os.path.exists(export_path):
+                self.print_message(
+                    f"[INFO] Nenhum arquivo antigo para deletar: {export_path}", "cyan"
+                )
+                return True
+
+            for attempt in range(1, retries + 1):
+                try:
+                    os.remove(export_path)
+                    self.print_message(
+                        f"[INFO] Arquivo antigo deletado: {export_path}", "green"
+                    )
+                    return True
+                except PermissionError:
+                    self.print_message(
+                        f"[WARN] Arquivo em uso (tentativa {attempt}/{retries}). "
+                        f"Feche antes de continuar: {export_path}",
+                        "yellow",
+                    )
+                    time.sleep(delay)
+                except Exception as e:
+                    self.print_message(f"[ERRO] Falha ao deletar arquivo antigo: {e}", "red")
+                    time.sleep(delay)
+
+            self.print_message(
+                f"[ERRO] Não foi possível deletar após {retries} tentativas: {export_path}", "red"
+            )
+            return False
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro na rotina de deleção: {e}", "red")
+            return False
+
+    def wait_for_export_file(self, timeout_sec=None, poll_sec=None) -> bool:
+        timeout_sec = timeout_sec or self.FILE_WAIT_TIMEOUT_SEC
+        poll_sec    = poll_sec    or self.FILE_WAIT_POLL_SEC
+        export_path = self.get_export_path()
+        end = time.time() + timeout_sec
+        while time.time() < end:
+            if os.path.exists(export_path):
+                try:
+                    if os.path.getsize(export_path) > 0:
+                        return True
+                except Exception:
+                    pass
+            time.sleep(poll_sec)
+        return False
+
+    # -------------------------------------------------------
+    # SM37 – parse do TXT exportado
+    # -------------------------------------------------------
+    def parse_sm37_txt(self, file_path: str):
+        rows = []
+        if not os.path.exists(file_path):
+            return rows
+
+        content = None
+        for enc in ("utf-8", "latin-1"):
+            try:
+                with open(file_path, "r", encoding=enc, errors="replace") as f:
+                    content = f.read().splitlines()
+                break
+            except Exception:
+                continue
+
+        if content is None:
+            return rows
+
+        for line in content:
+            line_stripped = line.strip("\n")
+
+            if not line_stripped.strip().startswith("|"):
+                continue
+            if set(line_stripped.replace("|", "").strip()) <= set("-"):
+                continue
+
+            # índices posicionais fixos — NÃO filtra vazios
+            parts = [p.strip() for p in line_stripped.split("|")]
+
+            if len(parts) < 10:
+                continue
+
+            nome_job    = parts[1]
+            autor       = parts[3]
+            status      = parts[4]
+            data_inicio = parts[5]
+            hora_inicio = parts[6]
+            data_final  = parts[7]
+            hora_fim    = parts[8]
+            duracao     = parts[9]
+
+            if not nome_job or nome_job.startswith("*"):
+                continue
+
+            rows.append({
+                "NomeJob":     nome_job,
+                "Autor":       autor,
+                "Status":      status,
+                "Data_inicio": data_inicio,
+                "Hora_inicio": hora_inicio,
+                "Data_final":  data_final,
+                "Hora_fim":    hora_fim,
+                "Duracao":     duracao,
+            })
+
+        return rows
+
+    # -------------------------------------------------------
+    # SM37 – validação: todas as linhas do job devem ser CONCL
+    # -------------------------------------------------------
+    def validate_sm37_export(self, data_atual: str) -> bool:
+        export_path = self.get_export_path()
+        rows = self.parse_sm37_txt(export_path)
+
+        if not rows:
+            self.print_message(
+                "[WARN] Arquivo exportado vazio ou não foi possível parsear.", "yellow"
+            )
+            return False
+
+        target_job = self._norm(self.JOB_NAME_TARGET)
+        filtered = [
+            r for r in rows
+            if self._norm(r.get("NomeJob")) == target_job
+            and (r.get("Data_inicio") or "").strip() == data_atual
+        ]
+
+        if not filtered:
+            self.print_message(
+                f"[WARN] Nenhuma linha encontrada para job={self.JOB_NAME_TARGET} "
+                f"na data {data_atual}.",
+                "yellow",
+            )
+            return False
+
+        not_ok = [
+            r for r in filtered
+            if self._norm_status(r.get("Status")) != self.STATUS_OK
+        ]
+
+        if not_ok:
+            self.print_message(
+                f"[INFO] Validação falhou: {len(not_ok)}/{len(filtered)} linhas ainda não CONCL.",
+                "yellow",
+            )
+            for ex in not_ok[:5]:
+                self.print_message(
+                    f"[PENDENTE] Job={ex.get('NomeJob')} Data={ex.get('Data_inicio')} "
+                    f"Status={ex.get('Status')} HoraIni={ex.get('Hora_inicio')}",
+                    "yellow",
+                )
+            return False
+
+        self.print_message(
+            f"[OK] SM37: todas as {len(filtered)} linhas do job {self.JOB_NAME_TARGET} "
+            f"na data {data_atual} estão CONCL.",
+            "green",
+        )
+        return True
+
+    # -------------------------------------------------------
+    # SM37 – exportação (uma tentativa)
+    # -------------------------------------------------------
+    def export_sm37_once(self, data_atual: str) -> bool:
+        session = self.session
+        try:
+            session.findById("wnd[0]").maximize()
+            session.findById("wnd[0]/tbar[0]/okcd").text = "/NSM37"
+            session.findById("wnd[0]").sendVKey(0)
+
+            if not self.wait_for_id("wnd[0]/usr/txtBTCH2170-USERNAME", timeout=20):
+                self.print_message(
+                    "[ERRO] Campo BTCH2170-USERNAME não encontrado na SM37.", "red"
+                )
+                self.debug_status()
+                return False
+
+            session.findById("wnd[0]/usr/txtBTCH2170-USERNAME").text = (
+                self.matricula_sap or ""
+            ).upper()
+            session.findById("wnd[0]/usr/ctxtBTCH2170-FROM_DATE").text = data_atual
+            session.findById("wnd[0]/usr/ctxtBTCH2170-TO_DATE").text  = data_atual
+            session.findById("wnd[0]/usr/ctxtBTCH2170-TO_DATE").setFocus()
+            session.findById("wnd[0]/usr/ctxtBTCH2170-TO_DATE").caretPosition = 10
+            session.findById("wnd[0]").sendVKey(0)
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+
+            if not self.delete_old_export_file(retries=5, delay=1.0):
+                self.print_message(
+                    "[ERRO] Interrompendo: não foi possível remover arquivo antigo.", "red"
+                )
+                return False
+
+            session.findById("wnd[0]/mbar/menu[3]/menu[0]/menu[2]").select()
+
+            if self.wait_for_id("wnd[1]/tbar[0]/btn[0]", timeout=10):
+                session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            if not self.wait_for_id("wnd[1]/usr/ctxtDY_PATH", timeout=20):
+                self.print_message(
+                    "[ERRO] Janela de download (DY_PATH) não apareceu.", "red"
+                )
+                self.debug_status()
+                return False
+
+            session.findById("wnd[1]/usr/ctxtDY_PATH").text             = self.SM37_EXPORT_DIR
+            session.findById("wnd[1]/usr/ctxtDY_FILENAME").text          = self.SM37_EXPORT_FILE
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").text     = self.SM37_EXPORT_ENCODING
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").setFocus()
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").caretPosition = len(
+                self.SM37_EXPORT_ENCODING
+            )
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            if not self.wait_for_export_file():
+                self.print_message(
+                    f"[ERRO] Arquivo não apareceu/ficou vazio: {self.get_export_path()}", "red"
+                )
+                return False
+
+            self.print_message("[INFO] Arquivo SM37 exportado com sucesso.", "cyan")
+            return True
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro durante exportação SM37: {e}", "red")
+            self.debug_status()
+            return False
+
+    # -------------------------------------------------------
+    # SM37 – aguarda CONCL em loop (chamado após cada arquivo)
+    # -------------------------------------------------------
+    def aguardar_conclusao_sm37(self) -> bool:
+        """
+        Exporta a SM37 e verifica se TODAS as linhas do job LIBERAR_05_3
+        da data de hoje estão com status CONCL.
+        Repete a cada RECHECK_INTERVAL_SEC segundos até confirmar.
+        """
+        data_atual = datetime.now().strftime("%d.%m.%Y")
+
+        self.print_message(
+            f"[SM37] Aguardando conclusão do job '{self.JOB_NAME_TARGET}' "
+            f"(data={data_atual}, usuário={self.matricula_sap})...",
+            "blue",
+        )
+
+        tentativa = 0
+        while True:
+            tentativa += 1
+            self.print_message(
+                f"[SM37] Tentativa #{tentativa}: exportar e validar...", "cyan"
+            )
+
+            ok_export = self.export_sm37_once(data_atual)
+            if not ok_export:
+                self.print_message(
+                    f"[SM37] Falha na exportação. Aguardando {self.RECHECK_INTERVAL_SEC}s...",
+                    "yellow",
+                )
+                time.sleep(self.RECHECK_INTERVAL_SEC)
+                continue
+
+            ok_validacao = self.validate_sm37_export(data_atual)
+            if ok_validacao:
+                self.print_message(
+                    "[SM37] Job concluído! Prosseguindo para o próximo arquivo.", "green"
+                )
+                return True
+
+            self.print_message(
+                f"[SM37] Job ainda não CONCL. Aguardando {self.RECHECK_INTERVAL_SEC}s...",
+                "yellow",
+            )
+            time.sleep(self.RECHECK_INTERVAL_SEC)
+
+    # -------------------------------------------------------
+    # LSMW (1 arquivo) – LIBERAR_05_3
+    # -------------------------------------------------------
+    def run_sap_script_lsmw(self, file_path: str) -> Tuple[bool, str]:
+        session       = self.session
+        file_name     = os.path.basename(file_path)
+        usuario_macro = (self.matricula_sap or "").strip().upper()
+
+        self.remove_bom_if_any(file_path)
+
+        try:
+            if not os.path.exists(file_path):
+                return False, f"Arquivo não encontrado: {file_path}"
+
+            if not usuario_macro or usuario_macro == "DESCONHECIDO":
+                self.print_message(
+                    "[ERRO] Não foi possível identificar o usuário logado no SAP.", "red"
+                )
+                self.debug_status()
+                return False, "Usuário SAP não identificado"
+
+            if not self.wait_not_busy(timeout=600):
+                return False, "Sessão não ficou disponível (timeout)."
+
+            self.handle_possible_popup()
+
+            self.print_message(f"[INFO] Usuário SAP (dinâmico): {usuario_macro}", "blue")
+            self.print_message(f"[INFO] Arquivo: {file_path}", "blue")
+
+            session.findById("wnd[0]").maximize()
+            session.findById("wnd[0]/tbar[0]/okcd").text = "/NLSMW"
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/ctxt/SAPDMC/LSSCREEN-PROJECT").text = "FATURAMENTO"
+            session.findById("wnd[0]/usr/ctxt/SAPDMC/LSSCREEN-SUBPROJ").text = "CCGF"
+            session.findById("wnd[0]/usr/ctxt/SAPDMC/LSSCREEN-OBJECT").text  = "LIBERAR_05_3"
+            session.findById("wnd[0]/usr/ctxt/SAPDMC/LSSCREEN-OBJECT").setFocus()
+            session.findById("wnd[0]/usr/ctxt/SAPDMC/LSSCREEN-OBJECT").caretPosition = 12
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+
+            # Step 6
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[6,0]"
+            ).select()
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[6,0]"
+            ).setFocus()
+            session.findById("wnd[0]/tbar[1]/btn[32]").press()
+            session.findById("wnd[0]/tbar[1]/btn[25]").press()
+
+            session.findById("wnd[0]/usr/lbl[43,6]").setFocus()
+            session.findById("wnd[0]/usr/lbl[43,6]").caretPosition = 17
+            session.findById("wnd[0]").sendVKey(2)
+
+            if not self.wait_for_id("wnd[1]/usr/ctxt/SAPDMC/LSFSCREEN-FILENAME", timeout=20):
+                self.print_message("[ERRO] Janela de seleção de arquivo (wnd[1]) não apareceu.", "red")
+                self.debug_status()
+                return False, "Popup de arquivo não apareceu"
+
+            session.findById("wnd[1]/usr/ctxt/SAPDMC/LSFSCREEN-FILENAME").text = file_path
+            session.findById("wnd[1]/usr/txt/SAPDMC/LSFSCREEN-FILETEXT").text  = file_name
+            session.findById("wnd[1]/usr/txt/SAPDMC/LSFSCREEN-FILETEXT").setFocus()
+            session.findById("wnd[1]/usr/txt/SAPDMC/LSFSCREEN-FILETEXT").caretPosition = len(file_name)
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            session.findById("wnd[0]/tbar[0]/btn[11]").press()
+            session.findById("wnd[0]/tbar[0]/btn[3]").press()
+
+            # Step 8
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[8,0]"
+            ).select()
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[8,0]"
+            ).setFocus()
+            session.findById("wnd[0]/tbar[1]/btn[32]").press()
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+            session.findById("wnd[0]/tbar[0]/btn[3]").press()
+            session.findById("wnd[0]/tbar[0]/btn[3]").press()
+
+            # Step 10
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[10,0]"
+            ).select()
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[10,0]"
+            ).setFocus()
+            session.findById("wnd[0]/tbar[1]/btn[32]").press()
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+            session.findById("wnd[0]/tbar[0]/btn[3]").press()
+            session.findById("wnd[0]/tbar[0]/btn[3]").press()
+
+            # Step 12
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[12,0]"
+            ).select()
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[12,0]"
+            ).setFocus()
+            session.findById("wnd[0]/tbar[1]/btn[32]").press()
+
+            session.findById("wnd[0]/usr/txtP_SIZE").text  = "100"
+            session.findById("wnd[0]/usr/txtP_GROUP").text = "LIBERAR_05_3"
+            session.findById("wnd[0]/usr/txtP_USER").text  = usuario_macro
+            session.findById("wnd[0]/usr/txtP_USER").setFocus()
+            session.findById("wnd[0]/usr/txtP_USER").caretPosition = len(usuario_macro)
+
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+
+            if self.wait_for_id("wnd[1]/tbar[0]/btn[0]", timeout=10):
+                session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            # Step 13
+            session.findById(
+                "wnd[0]/usr/sub:/SAPDMC/SAPLLSMW_OBJ_000:0100/"
+                "rad/SAPDMC/LSSCREEN-STEPFLAG[13,0]"
+            ).setFocus()
+            session.findById("wnd[0]/tbar[1]/btn[32]").press()
+
+            session.findById(
+                "wnd[0]/usr/subD1000_HEADER:SAPMSBDC_CC:1005/txtD0100-MAPN"
+            ).text = "LIBERAR_05_3"
+
+            session.findById(
+                "wnd[0]/usr/subD1000_HEADER:SAPMSBDC_CC:1005/txtD0100-CREATOR"
+            ).text = usuario_macro
+            session.findById(
+                "wnd[0]/usr/subD1000_HEADER:SAPMSBDC_CC:1005/txtD0100-CREATOR"
+            ).setFocus()
+            session.findById(
+                "wnd[0]/usr/subD1000_HEADER:SAPMSBDC_CC:1005/txtD0100-CREATOR"
+            ).caretPosition = len(usuario_macro)
+            session.findById("wnd[0]").sendVKey(0)
+
+            if self.wait_for_id("wnd[0]/usr/tabsD1000_TABSTRIP/tabpNEU", timeout=10):
+                session.findById("wnd[0]/usr/tabsD1000_TABSTRIP/tabpNEU").select()
+
+            session.findById("wnd[0]/mbar/menu[1]/menu[0]").select()
+            session.findById("wnd[0]/mbar/menu[0]/menu[1]").select()
+
+            if self.wait_for_id("wnd[1]/tbar[0]/btn[0]", timeout=10):
+                session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            # Aguarda LSMW terminar de disparar o job
+            self.wait_not_busy(timeout=3600)
+            self.handle_possible_popup()
+
+            status = self.get_statusbar_text()
+            return True, (status or "OK")
+
+        except Exception as e:
+            status = self.get_statusbar_text()
+            return False, f"ERRO: {e} | STATUS: {status}"
+
+    # -------------------------------------------------------
+    # PROCESSAR TODOS (1 por vez) + aguarda SM37 entre arquivos
+    # -------------------------------------------------------
+    def processar_arquivos_liberacao(self, salvar_csv=True, csv_path=None):
+        arquivos = self.listar_arquivos_txt(self.INPUT_DIR)
+        if not arquivos:
+            self.print_message(
+                f"[INFO] Nenhum .txt encontrado em: {self.INPUT_DIR}", "yellow"
+            )
+            return
+
+        self.print_message(f"[INFO] Matrícula SAP detectada: {self.matricula_sap}", "cyan")
+        self.print_message(f"[INFO] Total de arquivos: {len(arquivos)}", "cyan")
+        self.print_message(f"[INFO] Origem:  {self.INPUT_DIR}", "cyan")
+        self.print_message(f"[INFO] Destino: {self.PROCESSED_DIR}", "cyan")
+
+        results         = []
+        inicio_geral_dt = datetime.now()
+        inicio_geral_ep = time.time()
+
+        for idx, file_path in enumerate(arquivos, 1):
+            base = os.path.basename(file_path)
+            self.print_message(f"[{idx}/{len(arquivos)}] INICIANDO -> {base}", "white")
+
+            inicio_dt = datetime.now()
+            start     = time.time()
+
+            # ── 1. Processa o arquivo na LSMW ──────────────────────────
+            ok, status = self.run_sap_script_lsmw(file_path)
+
+            end    = time.time()
+            fim_dt = datetime.now()
+            dur    = end - start
+
+            # ── 2. Move o arquivo (OK ou ERRO) ─────────────────────────
+            try:
+                dest = self._move_to_processed(file_path, ok=ok)
+            except Exception as e:
+                dest = f"ERRO_MOVE: {e}"
+
+            results.append({
+                "arquivo_nome":    base,
+                "arquivo_origem":  file_path,
+                "arquivo_destino": dest,
+                "inicio_datahora": self._formatar_dt(inicio_dt),
+                "fim_datahora":    self._formatar_dt(fim_dt),
+                "duracao_hms":     self._formatar_tempo(dur),
+                "duracao_seg":     round(dur, 2),
+                "ok":              ok,
+                "status_final":    status,
+            })
+
+            cor = "green" if ok else "red"
+            self.print_message(
+                f"[{idx}/{len(arquivos)}] LSMW FINALIZOU -> {base} | "
+                f"Tempo: {self._formatar_tempo(dur)} | {status}",
+                cor,
+            )
+
+            # ── 3. Aguarda SM37 confirmar CONCL antes do próximo arquivo ─
+            if ok and idx < len(arquivos):
+                self.print_message(
+                    f"[{idx}/{len(arquivos)}] Verificando SM37 antes de processar "
+                    f"o próximo arquivo...",
+                    "blue",
+                )
+                self.aguardar_conclusao_sm37()
+
+        fim_geral_dt = datetime.now()
+        total_time   = time.time() - inicio_geral_ep
+
+        self.print_message(f"[RESUMO] INÍCIO:  {self._formatar_dt(inicio_geral_dt)}", "cyan")
+        self.print_message(f"[RESUMO] FIM:     {self._formatar_dt(fim_geral_dt)}", "cyan")
+        self.print_message(f"[RESUMO] DURAÇÃO: {self._formatar_tempo(total_time)}", "cyan")
+        self.print_message(f"[RESUMO] Arquivos: {len(results)}", "cyan")
+
+        if salvar_csv:
+            try:
+                if csv_path is None:
+                    csv_path = os.path.join(self.INPUT_DIR, "log_liberacao_sap_1janela.csv")
+
+                with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                    writer = csv.DictWriter(
+                        f,
+                        fieldnames=[
+                            "arquivo_nome", "arquivo_origem", "arquivo_destino",
+                            "inicio_datahora", "fim_datahora",
+                            "duracao_hms", "duracao_seg",
+                            "ok", "status_final",
+                        ],
+                    )
+                    writer.writeheader()
+                    for r in results:
+                        writer.writerow(r)
+
+                self.print_message(f"[OK] CSV salvo em: {csv_path}", "green")
+            except Exception as e:
+                self.print_message(f"[AVISO] Não foi possível salvar CSV: {e}", "yellow")
+
+
+def load_env_variables(file_path):
+    env_vars = {}
+    try:
+        with open(file_path, 'r', encoding='utf-8') as file:
+            for line in file:
+                line = line.strip()
+                if line and '=' in line and not line.startswith('#'):
+                    key, value = line.split('=', 1)
+                    env_vars[key.strip()] = value.strip()
+    except Exception as e:
+        print(f"[ERRO] Erro ao carregar arquivo de variáveis: {e}")
+    return env_vars
+
+
+def main():
+    try:
+        env_vars = load_env_variables(r"C:\CLB342609\acessos\acesso.txt")
+
+        host     = env_vars.get('HOST')
+        user     = env_vars.get('USER')
+        port     = env_vars.get('PORT')
+        password = env_vars.get('PASSWORD')
+        database = env_vars.get('DATABASE')
+
+        if not all([host, user, port, password, database]):
+            print(colored('[ERRO] Variáveis de conexão incompletas no acesso.txt', 'red'))
+            return
+
+        sap_automation = SAPAutomation(host, user, port, password, database)
+
+        sap_automation.processar_arquivos_liberacao(
+            salvar_csv=True,
+            csv_path=r"C:\MMGD\log_liberacao_sap_1janela.csv"
+        )
+
+    except Exception as e:
+        print(f"{colored('[ERRO] Erro durante o processo:', 'red')} {e}")
+        import traceback
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+#C:\MMGD\scripts\18_ApiLiberacao\GD2\04_sm37_liberacao.py
+import warnings
+import os
+import time
+import re
+import win32com.client as w32
+from sqlalchemy import create_engine
+from datetime import datetime
+from termcolor import colored
+from colorama import init
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+class SAPAutomation:
+    # ✅ Parâmetros do SM37
+    SM37_EXPORT_DIR = r"C:\MMGD\database\entrada\status_lsmw"
+    SM37_EXPORT_FILE = "base_liberacao.txt"
+    SM37_EXPORT_ENCODING = "4110"
+
+    # ✅ Parâmetros da validação/repetição
+    JOB_NAME_TARGET = "LIBERAR_05_3"
+    STATUS_OK = "CONCL"
+    RECHECK_INTERVAL_SEC = 30
+    FILE_WAIT_TIMEOUT_SEC = 60
+    FILE_WAIT_POLL_SEC = 1
+
+    def __init__(self, host, user, port, password, database):
+        self.hana_conn = create_engine(f'hana://{user}:{password}@{host}:{port}/{database}')
+        self.session = self.sap_connect()
+
+        # ✅ captura matrícula do usuário logado no SAP (MAIÚSCULO)
+        self.matricula_sap = self.obter_matricula_sap()
+
+    def sap_connect(self):
+        SapGuiAuto = w32.GetObject("SAPGUI")
+        application = SapGuiAuto.GetScriptingEngine
+        connection = application.Children(0)
+
+        # ✅ mantenha Children(0) se for a primeira sessão
+        session = connection.Children(0)
+        return session
+
+    # =========================
+    # CAPTURA MATRÍCULA DO USUÁRIO LOGADO NO SAP
+    # =========================
+    def obter_usuario_sap(self) -> str:
+        """
+        Retorna o usuário logado no SAP (via SAP GUI Scripting).
+        Normalmente isso já vem como matrícula/ID (ex: CLB342609).
+        """
+        try:
+            return getattr(self.session.Info, "User", None) or "DESCONHECIDO"
+        except Exception:
+            return "DESCONHECIDO"
+
+    def extrair_matricula_com_iniciais(self, texto: str) -> str:
+        """Extrai matrícula preservando prefixo (letras) + dígitos e força MAIÚSCULO."""
+        if not texto:
+            return None
+
+        s = str(texto).strip()
+
+        # 1) Letras + separador opcional + dígitos
+        m = re.search(r'([A-Za-z]{1,10})[\._\-\s]*([0-9]{4,12})', s)
+        if m:
+            return (m.group(1) + m.group(2)).upper()
+
+        # 2) Apenas dígitos
+        m = re.search(r'([0-9]{4,12})', s)
+        if m:
+            return m.group(1)
+
+        # 3) Fallback final
+        return s.upper()
+
+    def obter_matricula_sap(self) -> str:
+        """
+        Matrícula do SAP:
+        - Prioriza variável de ambiente MATRICULA_SAP (se existir)
+        - Senão, usa session.Info.User
+        """
+        matricula_env = os.environ.get("MATRICULA_SAP")
+        if matricula_env and str(matricula_env).strip():
+            return self.extrair_matricula_com_iniciais(str(matricula_env).strip())
+
+        user_sap = self.obter_usuario_sap()
+        return self.extrair_matricula_com_iniciais(user_sap)
+
+    # =========================
+    # UTILITÁRIOS
+    # =========================
+    def print_message(self, message, color="white"):
+        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        print(f"\n{current_time} - {colored(message, color)}\n")
+
+    def debug_status(self):
+        """Mostra a barra de status e o título para diagnosticar quando mudar de tela."""
+        try:
+            title = self.session.findById("wnd[0]").Text
+        except Exception:
+            title = "<sem título>"
+
+        try:
+            sbar = self.session.findById("wnd[0]/sbar").Text
+        except Exception:
+            sbar = "<sem statusbar>"
+
+        self.print_message(f"[DEBUG] Tela: {title} | StatusBar: {sbar}", "yellow")
+
+    def wait_for_id(self, id_path, timeout=20, interval=0.3):
+        """Espera o controle existir antes de usar (evita 'control not found')."""
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                self.session.findById(id_path)
+                return True
+            except Exception:
+                time.sleep(interval)
+        return False
+
+    def get_export_path(self) -> str:
+        return os.path.join(self.SM37_EXPORT_DIR, self.SM37_EXPORT_FILE)
+
+    # =========================
+    # DELETA O ARQUIVO ANTIGO ANTES DE EXPORTAR
+    # =========================
+    def delete_old_export_file(self, retries=5, delay=1.0) -> bool:
+        """
+        Deleta o arquivo antigo de exportação antes de gerar um novo.
+        - Cria a pasta se não existir
+        - Tenta deletar com retries (caso esteja em uso)
+        """
+        try:
+            os.makedirs(self.SM37_EXPORT_DIR, exist_ok=True)
+            export_path = self.get_export_path()
+
+            if not os.path.exists(export_path):
+                self.print_message(f"[INFO] Nenhum arquivo antigo para deletar: {export_path}", "cyan")
+                return True
+
+            for attempt in range(1, retries + 1):
+                try:
+                    os.remove(export_path)
+                    self.print_message(f"[INFO] Arquivo antigo deletado: {export_path}", "green")
+                    return True
+                except PermissionError:
+                    self.print_message(
+                        f"[WARN] Arquivo em uso (tentativa {attempt}/{retries}). "
+                        f"Feche o arquivo e/ou Excel/Bloco de Notas: {export_path}",
+                        "yellow"
+                    )
+                    time.sleep(delay)
+                except Exception as e:
+                    self.print_message(f"[ERRO] Falha ao deletar arquivo antigo: {e}", "red")
+                    time.sleep(delay)
+
+            self.print_message(
+                f"[ERRO] Não foi possível deletar o arquivo antigo após {retries} tentativas: {export_path}",
+                "red"
+            )
+            return False
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro na rotina de deleção do arquivo antigo: {e}", "red")
+            return False
+
+    # =========================
+    # ESPERA O ARQUIVO SER GERADO (EXISTIR E TER CONTEÚDO)
+    # =========================
+    def wait_for_export_file(self, timeout_sec=None, poll_sec=None) -> bool:
+        timeout_sec = timeout_sec or self.FILE_WAIT_TIMEOUT_SEC
+        poll_sec = poll_sec or self.FILE_WAIT_POLL_SEC
+
+        export_path = self.get_export_path()
+        end = time.time() + timeout_sec
+
+        while time.time() < end:
+            if os.path.exists(export_path):
+                try:
+                    if os.path.getsize(export_path) > 0:
+                        return True
+                except Exception:
+                    pass
+            time.sleep(poll_sec)
+
+        return False
+
+    # =========================
+    # PARSE DO TXT DO SM37 (TABELA COM PIPE |)
+    # =========================
+    def _norm(self, s: str) -> str:
+        """Normaliza texto: remove espaços e converte em MAIÚSCULO."""
+        return (s or "").strip().upper()
+
+    def _norm_status(self, s: str) -> str:
+        """Normaliza status: remove espaços e ponto final (Concl. -> CONCL)."""
+        s = self._norm(s)
+        s = s.replace(".", "")
+        return s
+
+    def parse_sm37_txt(self, file_path: str):
+        """
+        Lê o txt exportado do SM37 e retorna uma lista de linhas (dict) da tabela.
+
+        ✅ CORREÇÃO: NÃO filtra strings vazias após o split por '|'.
+        Jobs com status 'ativo' não possuem Data_final nem Hora_fim, o que gerava
+        strings vazias que eram removidas, deslocando os índices e fazendo essas
+        linhas serem descartadas (len(parts) < 8). A correção usa índices posicionais
+        fixos, preservando as colunas vazias.
+
+        Estrutura esperada das colunas (índices após split por '|'):
+          0: ''  (borda esquerda)
+          1: NomeJob
+          2: Li
+          3: Autor
+          4: Status
+          5: Data_inicio
+          6: Hora_inicio
+          7: Data_final    ← vazio para jobs ativos
+          8: Hora_fim      ← vazio para jobs ativos
+          9: Duracao
+         10: ''  (borda direita)
+        """
+        rows = []
+        if not os.path.exists(file_path):
+            return rows
+
+        content = None
+        for enc in ("utf-8", "latin-1"):
+            try:
+                with open(file_path, "r", encoding=enc, errors="replace") as f:
+                    content = f.read().splitlines()
+                break
+            except Exception:
+                continue
+
+        if content is None:
+            return rows
+
+        for line in content:
+            line_stripped = line.strip("\n")
+
+            # Ignora linhas que não são de dados
+            if not line_stripped.strip().startswith("|"):
+                continue
+
+            # Ignora linhas separadoras (-------)
+            if set(line_stripped.replace("|", "").strip()) <= set("-"):
+                continue
+
+            # ✅ SEM filtro de strings vazias — mantém posições fixas das colunas
+            parts = [p.strip() for p in line_stripped.split("|")]
+
+            # Mínimo de 10 partes: '' | NomeJob | Li | Autor | Status | DataIni | HoraIni | DataFim | HoraFim | Duracao | ''
+            if len(parts) < 10:
+                continue
+
+            nome_job    = parts[1]
+            # parts[2]  = coluna "Li" (ignorada)
+            autor       = parts[3]
+            status      = parts[4]
+            data_inicio = parts[5]
+            hora_inicio = parts[6]
+            data_final  = parts[7]
+            hora_fim    = parts[8]
+            duracao     = parts[9]
+
+            # Ignora linha de resumo (*Resumo)
+            if not nome_job or nome_job.startswith("*"):
+                continue
+
+            rows.append({
+                "NomeJob":      nome_job,
+                "Autor":        autor,
+                "Status":       status,
+                "Data_inicio":  data_inicio,
+                "Hora_inicio":  hora_inicio,
+                "Data_final":   data_final,
+                "Hora_fim":     hora_fim,
+                "Duracao":      duracao
+            })
+
+        return rows
+
+    # =========================
+    # VALIDAÇÃO: TODAS LINHAS DO JOB NA DATA ATUAL DEVEM ESTAR CONCL.
+    # =========================
+    def validate_sm37_export(self, data_atual: str) -> bool:
+        """
+        Retorna True se:
+          - Para TODAS as linhas em que Data_inicio == data_atual e NomeJob == CALC_ANOM
+          - o Status == Concl. (normalizado)
+        Se não houver nenhuma linha desse job na data atual, retorna False.
+        """
+        export_path = self.get_export_path()
+        rows = self.parse_sm37_txt(export_path)
+
+        if not rows:
+            self.print_message("[WARN] Arquivo exportado vazio ou não foi possível parsear a tabela.", "yellow")
+            return False
+
+        target_job = self._norm(self.JOB_NAME_TARGET)
+
+        filtered = []
+        for r in rows:
+            nome = self._norm(r.get("NomeJob"))
+            data_ini = (r.get("Data_inicio") or "").strip()
+            if nome == target_job and data_ini == data_atual:
+                filtered.append(r)
+
+        if not filtered:
+            self.print_message(
+                f"[WARN] Nenhuma linha encontrada para NomeJob={self.JOB_NAME_TARGET} na data {data_atual}.",
+                "yellow"
+            )
+            return False
+
+        not_ok = []
+        for r in filtered:
+            status_norm = self._norm_status(r.get("Status"))
+            if status_norm != self.STATUS_OK:
+                not_ok.append(r)
+
+        if not_ok:
+            self.print_message(
+                f"[INFO] Validação falhou: {len(not_ok)}/{len(filtered)} linhas ainda não estão CONCL.",
+                "yellow"
+            )
+            for ex in not_ok[:5]:
+                self.print_message(
+                    f"[PENDENTE] Job={ex.get('NomeJob')} Data={ex.get('Data_inicio')} "
+                    f"Status={ex.get('Status')} HoraIni={ex.get('Hora_inicio')}",
+                    "yellow"
+                )
+            return False
+
+        self.print_message(
+            f"[OK] Validação passou: todas as {len(filtered)} linhas do job {self.JOB_NAME_TARGET} "
+            f"na data {data_atual} estão CONCL.",
+            "green"
+        )
+        return True
+
+    # =========================
+    # EXPORTAÇÃO SM37 (UMA ÚNICA VEZ)
+    # =========================
+    def export_sm37_once(self, data_atual: str) -> bool:
+        """Executa a SM37 e exporta o arquivo txt."""
+        session = self.session
+
+        try:
+            session.findById("wnd[0]").maximize()
+            session.findById("wnd[0]/tbar[0]/okcd").text = "/NSM37"
+            session.findById("wnd[0]").sendVKey(0)
+
+            if not self.wait_for_id("wnd[0]/usr/txtBTCH2170-USERNAME", timeout=20):
+                self.print_message("[ERRO] Campo BTCH2170-USERNAME não encontrado na SM37.", "red")
+                self.debug_status()
+                return False
+
+            session.findById("wnd[0]/usr/txtBTCH2170-USERNAME").text = (self.matricula_sap or "").upper()
+
+            session.findById("wnd[0]/usr/ctxtBTCH2170-FROM_DATE").text = data_atual
+            session.findById("wnd[0]/usr/ctxtBTCH2170-TO_DATE").text = data_atual
+            session.findById("wnd[0]/usr/ctxtBTCH2170-TO_DATE").setFocus()
+            session.findById("wnd[0]/usr/ctxtBTCH2170-TO_DATE").caretPosition = 10
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+
+            if not self.delete_old_export_file(retries=5, delay=1.0):
+                self.print_message("[ERRO] Interrompendo: não foi possível remover o arquivo antigo.", "red")
+                return False
+
+            session.findById("wnd[0]/mbar/menu[3]/menu[0]/menu[2]").select()
+
+            if self.wait_for_id("wnd[1]/tbar[0]/btn[0]", timeout=10):
+                session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            if not self.wait_for_id("wnd[1]/usr/ctxtDY_PATH", timeout=20):
+                self.print_message("[ERRO] Janela de download (DY_PATH) não apareceu.", "red")
+                self.debug_status()
+                return False
+
+            session.findById("wnd[1]/usr/ctxtDY_PATH").text = self.SM37_EXPORT_DIR
+            session.findById("wnd[1]/usr/ctxtDY_FILENAME").text = self.SM37_EXPORT_FILE
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").text = self.SM37_EXPORT_ENCODING
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").setFocus()
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").caretPosition = len(self.SM37_EXPORT_ENCODING)
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            if not self.wait_for_export_file():
+                self.print_message(
+                    f"[ERRO] Exportação executou, mas o arquivo não apareceu/ficou vazio no tempo limite: {self.get_export_path()}",
+                    "red"
+                )
+                return False
+
+            self.print_message("[INFO] Arquivo exportado e detectado no disco.", "cyan")
+            return True
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro durante exportação SM37: {e}", "red")
+            self.debug_status()
+            return False
+
+    # =========================
+    # ROTINA COMPLETA: EXPORTAR + VALIDAR + REPETIR ATÉ CONCLUIR
+    # =========================
+    def run_sap_script_lsmw(self):
+        """
+        Mantive o nome da função por compatibilidade com seu main().
+        Agora:
+          - exporta SM37 para txt
+          - valida se todas as linhas do job CALC_ANOM na data atual estão CONCL.
+          - se não, espera 30s e repete (deleta + exporta + valida)
+        """
+        try:
+            data_atual = datetime.now().strftime("%d.%m.%Y")
+
+            self.print_message(
+                f"[INFO] Iniciando rotina SM37 (job={self.JOB_NAME_TARGET}) | Usuário SAP: {self.matricula_sap} | Data: {data_atual}",
+                "blue"
+            )
+
+            tentativa = 0
+            while True:
+                tentativa += 1
+                self.print_message(f"[INFO] Tentativa #{tentativa}: exportar e validar...", "cyan")
+
+                ok_export = self.export_sm37_once(data_atual)
+                if not ok_export:
+                    self.print_message("[WARN] Falha na exportação. Aguardando 30 segundos para tentar novamente...", "yellow")
+                    time.sleep(self.RECHECK_INTERVAL_SEC)
+                    continue
+
+                ok_validacao = self.validate_sm37_export(data_atual)
+                if ok_validacao:
+                    self.print_message("[SUCESSO] Processo finalizado: todas as linhas estão CONCL.", "green")
+                    return True
+
+                self.print_message("[INFO] Ainda há linhas não CONCL. Aguardando 30 segundos para reprocessar...", "yellow")
+                time.sleep(self.RECHECK_INTERVAL_SEC)
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro na rotina completa SM37: {e}", "red")
+            self.debug_status()
+            return False
+
+
+def load_env_variables(file_path):
+    env_vars = {}
+    try:
+        with open(file_path, 'r', encoding='utf-8') as file:
+            for line in file:
+                line = line.strip()
+                if line and '=' in line and not line.startswith('#'):
+                    key, value = line.split('=', 1)
+                    env_vars[key.strip()] = value.strip()
+    except Exception as e:
+        print(f"[ERRO] Erro ao carregar arquivo de variáveis: {e}")
+    return env_vars
+
+
+def main():
+    try:
+        env_vars = load_env_variables(r"C:\CLB342609\acessos\acesso.txt")
+
+        host = env_vars.get('HOST')
+        user = env_vars.get('USER')
+        port = env_vars.get('PORT')
+        password = env_vars.get('PASSWORD')
+        database = env_vars.get('DATABASE')
+
+        if password:
+            sap_automation = SAPAutomation(host, user, port, password, database)
+            ok = sap_automation.run_sap_script_lsmw()
+
+            if ok:
+                sap_automation.print_message("[SUCESSO] Processo Finalizado!", "green")
+            else:
+                sap_automation.print_message("[ERRO] Processo Finalizado com falhas!", "red")
+        else:
+            print(colored('[ERRO] Não foi possível obter a senha.', 'red'))
+
+    except Exception as e:
+        print(f"{colored('[ERRO] Erro durante o processo:', 'red')} {e}")
+        import traceback
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+#C:\MMGD\scripts\18_ApiLiberacao\GD2\05_ercho_liberacao.py
+import warnings
+import os
+import re
+import getpass
+import win32com.client as w32
+import pandas as pd
+from sqlalchemy import create_engine, text
+from datetime import datetime, timedelta
+from colorama import init
+from dotenv import load_dotenv
+import time  # necessário para countdown, wait_ready e sap_connect
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+
+def countdown(segundos: int, mensagem: str = "Aguardando antes de iniciar o processamento"):
+    """
+    ⏳ Temporizador regressivo em segundos (mostra mm:ss).
+    """
+    print(f"\n[INFO] {mensagem}: {segundos} segundos...\n")
+    for restante in range(segundos, 0, -1):
+        mins, secs = divmod(restante, 60)
+        print(f"\r[INFO] Iniciando em {mins:02d}:{secs:02d} (mm:ss) ...", end="", flush=True)
+        time.sleep(1)
+    print("\r[INFO] Iniciando agora!                           \n")
+
+
+class SAPAutomation:
+    def __init__(self, host, user, port, password, database):
+        self.hana_conn = create_engine(f'hana://{user}:{password}@{host}:{port}/{database}')
+        self.session = self.sap_connect()
+
+        # Fixos solicitados para o log MMGD_ATUALIZACAO
+        self.nome_log = "MMGD_LIBERACAO_ERCHO"
+        self.rpa_log = "04_liberacoes_ercho.py"
+
+        # NOVO: identifica matrículas separadas (Remota e SAP)
+        self.matricula_remota = self.obter_matricula_remota()
+        self.matricula_sap = self.obter_matricula_sap()
+
+    # ==========================================================
+    # sap_connect usa SAP_CONNECTION_INDEX / SAP_SESSION_INDEX
+    # e espera a sessão ficar pronta
+    # ==========================================================
+    def sap_connect(self):
+        SapGuiAuto = w32.GetObject("SAPGUI")
+        application = SapGuiAuto.GetScriptingEngine  # propriedade
+
+        conn_i = int(os.getenv("SAP_CONNECTION_INDEX", "0"))
+        sess_i = int(os.getenv("SAP_SESSION_INDEX", "0"))
+
+        connection = application.Children(conn_i)
+        session = connection.Children(sess_i)
+
+        # Espera a sessão ficar pronta para evitar COM error
+        end = time.time() + 30
+        while time.time() < end:
+            try:
+                if not session.Busy:
+                    # toque leve para validar que wnd[0] responde
+                    session.findById("wnd[0]").Text
+                    return session
+            except Exception:
+                pass
+            time.sleep(0.2)
+
+        return session
+
+    # ==========================================================
+    # helper para aguardar SAP "pronto"
+    # ==========================================================
+    def wait_ready(self, timeout=60):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                if not self.session.Busy:
+                    self.session.findById("wnd[0]").Text
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.2)
+        return False
+
+    # =========================
+    # IDENTIFICAÇÃO DO EXECUTOR (REMOTO/VDI + SAP)
+    # =========================
+    def obter_usuario_windows(self) -> str:
+        """
+        Retorna o usuário do Windows no ambiente remoto (Benep/Citrix/VDI).
+        Tenta múltiplas formas para ser resiliente.
+        """
+        try:
+            return os.getlogin()
+        except Exception:
+            pass
+
+        try:
+            return getpass.getuser()
+        except Exception:
+            pass
+
+        return os.environ.get("USERNAME") or os.environ.get("USER") or "DESCONHECIDO"
+
+    def obter_usuario_sap(self) -> str:
+        """
+        Retorna o usuário logado no SAP (se disponível via SAP GUI Scripting).
+        """
+        try:
+            return getattr(self.session.Info, "User", None) or "DESCONHECIDO"
+        except Exception:
+            return "DESCONHECIDO"
+
+    def extrair_matricula_com_iniciais(self, texto: str) -> str:
+        """
+        Extrai matrícula preservando iniciais/prefixo (letras) e colocando em MAIÚSCULO.
+        """
+        if not texto:
+            return None
+
+        s = str(texto).strip()
+
+        # 1) Letras + separador opcional + dígitos
+        m = re.search(r'([A-Za-z]{1,10})[\._\-\s]*([0-9]{4,12})', s)
+        if m:
+            return (m.group(1) + m.group(2)).upper()
+
+        # 2) Apenas dígitos
+        m = re.search(r'([0-9]{4,12})', s)
+        if m:
+            return m.group(1)
+
+        # 3) Fallback final
+        return s.upper()
+
+    def obter_matricula_remota(self) -> str:
+        """
+        Matrícula do ambiente remoto/Windows.
+        Prioriza variável de ambiente MATRICULA_REMOTA, se existir;
+        caso contrário, tenta extrair do username do Windows.
+        """
+        matricula_env = os.environ.get("MATRICULA_REMOTA")
+        if matricula_env and str(matricula_env).strip():
+            return self.extrair_matricula_com_iniciais(str(matricula_env).strip())
+
+        user_win = self.obter_usuario_windows()
+        return self.extrair_matricula_com_iniciais(user_win)
+
+    def obter_matricula_sap(self) -> str:
+        """
+        Matrícula do SAP.
+        Prioriza variável de ambiente MATRICULA_SAP, se existir;
+        caso contrário, tenta extrair do session.Info.User.
+        """
+        matricula_env = os.environ.get("MATRICULA_SAP")
+        if matricula_env and str(matricula_env).strip():
+            return self.extrair_matricula_com_iniciais(str(matricula_env).strip())
+
+        user_sap = self.obter_usuario_sap()
+        return self.extrair_matricula_com_iniciais(user_sap)
+
+    # =========================
+    # LOG MMGD_ATUALIZACAO
+    # =========================
+    def registrar_atualizacao(self, status: str, detalhe: str = None):
+        """
+        Registra execução na tabela CLB356379.MMGD_ATUALIZACAO
+        com NOME = MMGD_LIBERACAO_ERCHO e RPA = 04_liberacoes_ercho.py
+
+        Colunas atuais da tabela:
+        (NOME, DATA, HORA, RPA, STATUS, MATRICULA_REMOTA, MATRICULA_SAP)
+        """
+        try:
+            agora = datetime.now()
+            data_str = agora.strftime("%Y-%m-%d")
+            hora_str = agora.strftime("%H:%M:%S")
+
+            status_final = status if status else "ERRO"
+
+            if detalhe:
+                detalhe = str(detalhe)
+                if len(detalhe) > 180:
+                    detalhe = detalhe[:180] + "..."
+
+                status_final = f"{status_final} - {detalhe}"
+
+                if len(status_final) > 255:
+                    status_final = status_final[:255]
+
+            query = text("""
+                INSERT INTO CLB356379.MMGD_ATUALIZACAO
+                    (NOME, DATA, HORA, RPA, STATUS, MATRICULA_REMOTA, MATRICULA_SAP)
+                VALUES
+                    (:nome, :data, :hora, :rpa, :status, :matricula_remota, :matricula_sap)
+            """)
+
+            with self.hana_conn.begin() as conn:
+                conn.execute(query, {
+                    "nome": self.nome_log,
+                    "data": data_str,
+                    "hora": hora_str,
+                    "rpa": self.rpa_log,
+                    "status": status_final,
+                    "matricula_remota": self.matricula_remota,
+                    "matricula_sap": self.matricula_sap
+                })
+
+            self.print_message(
+                f"[INFO] Atualização registrada em MMGD_ATUALIZACAO: "
+                f"NOME={self.nome_log} | RPA={self.rpa_log} | "
+                f"MATRICULA_REMOTA={self.matricula_remota} | MATRICULA_SAP={self.matricula_sap} | "
+                f"STATUS={status_final}",
+                "blue"
+            )
+        except Exception as e:
+            self.print_message(f"[AVISO] Falha ao registrar MMGD_ATUALIZACAO: {e}", "yellow")
+
+    def delete_hana_table(self):
+        """
+        Remove registros da última data encontrada (DATA_LIBERACAO)
+        """
+        try:
+            with self.hana_conn.connect() as conn:
+                select_query = """
+                    SELECT MAX(DATA_LIBERACAO) AS MAX_DATE
+                    FROM CLB356379.MMGD_LIBERACAO_ERCHO
+                """
+                result = conn.execute(text(select_query)).fetchone()
+                most_recent_date = result[0]
+
+                if most_recent_date:
+                    formatted_date = (
+                        most_recent_date.strftime('%Y-%m-%d')
+                        if hasattr(most_recent_date, 'strftime')
+                        else str(most_recent_date)
+                    )
+                    self.print_message(f"[INFO] Data mais recente encontrada: {formatted_date}", "blue")
+
+                    delete_query = f"""
+                        DELETE FROM CLB356379.MMGD_LIBERACAO_ERCHO
+                        WHERE DATA_LIBERACAO = '{formatted_date}'
+                    """
+                    conn.execute(text(delete_query))
+                    self.print_message(f"[INFO] Registros com data {formatted_date} excluídos com sucesso.", "green")
+                    return most_recent_date
+
+                self.print_message("[INFO] Nenhuma data encontrada na tabela.", "yellow")
+                return None
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao manipular dados da tabela: {e}", "red")
+            return None
+
+    def delete_file(self, file_path_ercho):
+        try:
+            if os.path.exists(file_path_ercho):
+                os.remove(file_path_ercho)
+                self.print_message(f"[INFO] Arquivo {file_path_ercho} excluído com sucesso.", "blue")
+            else:
+                self.print_message(f"[ERRO] Arquivo {file_path_ercho} não encontrado.", "red")
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao excluir o arquivo {file_path_ercho}: {e}", "red")
+
+    def run_sap_script(self, target_date) -> bool:
+        """
+        Executa extração no SAP e grava mmgd_ercho.txt
+        Retorna True se executou sem exceção, False caso contrário.
+        """
+        try:
+            file_path_ercho = r"C:\MMGD\database\entrada\sap\mmgd_ercho.txt"
+            self.delete_file(file_path_ercho)
+
+            date_str = target_date.strftime("%d%m%Y")
+            self.print_message(f"[INFO] Extraindo dados para a data: {date_str}", "blue")
+
+            if not self.wait_ready(60):
+                self.print_message("[ERRO] Sessão SAP não ficou pronta a tempo (timeout).", "red")
+                return False
+
+            session = self.session
+
+            session.findById("wnd[0]").maximize()
+            session.findById("wnd[0]/tbar[0]/okcd").text = "/NSE16N"
+            session.findById("wnd[0]").sendVKey(0)
+            session.findById("wnd[0]/usr/ctxtGD-TAB").text = "ERCHO"
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/ctxtGD-VARIANT").text = "/ERCHO_ST"
+            session.findById("wnd[0]/usr/ctxtGD-VARIANT").setFocus()
+            session.findById("wnd[0]/usr/ctxtGD-VARIANT").caretPosition = 9
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/txtGD-MAX_LINES").text = ""
+            session.findById("wnd[0]/usr/txtGD-MAX_LINES").setFocus()
+            session.findById("wnd[0]/usr/txtGD-MAX_LINES").caretPosition = 0
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-LOW[2,5]").text = date_str
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-HIGH[3,5]").text = date_str
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-HIGH[3,5]").setFocus()
+            session.findById("wnd[0]/usr/tblSAPLSE16NSELFIELDS_TC/ctxtGS_SELFIELDS-HIGH[3,5]").caretPosition = 8
+            session.findById("wnd[0]").sendVKey(0)
+
+            session.findById("wnd[0]/tbar[1]/btn[8]").press()
+
+            session.findById("wnd[0]/usr/cntlRESULT_LIST/shellcont/shell").pressToolbarContextButton("&MB_EXPORT")
+            session.findById("wnd[0]/usr/cntlRESULT_LIST/shellcont/shell").selectContextMenuItem("&PC")
+
+            session.findById(
+                "wnd[1]/usr/subSUBSCREEN_STEPLOOP:SAPLSPO5:0150/sub:SAPLSPO5:0150/radSPOPLI-SELFLAG[1,0]"
+            ).select()
+            session.findById(
+                "wnd[1]/usr/subSUBSCREEN_STEPLOOP:SAPLSPO5:0150/sub:SAPLSPO5:0150/radSPOPLI-SELFLAG[1,0]"
+            ).setFocus()
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            session.findById("wnd[1]/usr/ctxtDY_PATH").text = r"C:\\MMGD\\database\\entrada\\sap\\"
+            session.findById("wnd[1]/usr/ctxtDY_FILENAME").text = "mmgd_ercho.txt"
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").text = "4110"
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").setFocus()
+            session.findById("wnd[1]/usr/ctxtDY_FILE_ENCODING").caretPosition = 4
+            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+
+            return True
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao executar o script SAP: {e}", "red")
+            return False
+
+    def import_to_hana(self, file_path_ercho) -> bool:
+        """
+        Importa mmgd_ercho.txt para HANA.
+        Retorna True se importou com sucesso, False se deu erro.
+        """
+        try:
+            if not os.path.exists(file_path_ercho):
+                self.print_message(f"[ERRO] Arquivo {file_path_ercho} não encontrado para importação.", "red")
+                return False
+
+            df = pd.read_csv(file_path_ercho, sep='\t', skiprows=3, header=None)
+            df = df.iloc[:, 1:]
+            df.columns = ["DOC_CALCULO", "NE", "VALIDACAO", "ANOMALIA_MANUAL", "DATA_LIBERACAO", "MATRICULA", "DESVIO"]
+
+            df = df[df["DOC_CALCULO"].notna() & (df["DOC_CALCULO"].astype(str).str.strip() != "Nº doc.cálc.")]
+
+            def convert_date(value):
+                if pd.notna(value) and str(value).strip() != "":
+                    try:
+                        return pd.to_datetime(value, format="%d.%m.%Y").strftime("%Y-%m-%d")
+                    except ValueError:
+                        return None
+                return None
+
+            df["DATA_LIBERACAO"] = df["DATA_LIBERACAO"].apply(convert_date)
+
+            if not df.empty:
+                df.to_sql('MMGD_LIBERACAO_ERCHO', self.hana_conn, schema='CLB356379', if_exists='append', index=False)
+                self.print_message("[SUCESSO] Dados importados para a tabela MMGD_LIBERACAO_ERCHO.", "green")
+                return True
+            else:
+                self.print_message("[AVISO] Nenhuma linha válida para importação.", "yellow")
+                return True
+
+        except Exception as e:
+            self.print_message(f"[ERRO] Erro ao importar dados para o HANA: {e}", "red")
+            return False
+
+    def print_message(self, message, color):
+        current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # Mantive o formato atual para não quebrar seu padrão de logs
+        print(f"\n{current_time} - {(message, color)}\n")
+
+    def process_data(self):
+        """
+        Fluxo principal do ERCHO:
+          - Apaga arquivo
+          - Apaga registros do último dia na tabela
+          - Para cada dia, executa SAP e importa
+          - Ao final, registra MMGD_ATUALIZACAO com SUCESSO/ERRO
+        """
+        file_path_ercho = r"C:\MMGD\database\entrada\sap\mmgd_ercho.txt"
+        overall_ok = True
+
+        try:
+            self.delete_file(file_path_ercho)
+
+            most_recent_date = self.delete_hana_table()
+            if most_recent_date is None:
+                start_date = datetime.today().date() - timedelta(days=1)
+            else:
+                if hasattr(most_recent_date, 'date'):
+                    start_date = most_recent_date.date()
+                else:
+                    start_date = most_recent_date
+
+            today = datetime.today().date()
+            current_date = start_date
+
+            while current_date <= today:
+                ok_sap = self.run_sap_script(current_date)
+                ok_imp = self.import_to_hana(file_path_ercho)
+
+                if not ok_sap or not ok_imp:
+                    overall_ok = False
+
+                current_date += timedelta(days=1)
+
+            if overall_ok:
+                self.print_message("[SUCESSO] Processo Finalizado!", "green")
+                self.registrar_atualizacao("SUCESSO")
+            else:
+                self.print_message("[AVISO] Processo finalizado com falhas em alguma etapa.", "yellow")
+                self.registrar_atualizacao("ERRO", "Falha em SAP/Import em algum dia")
+
+        except Exception as e:
+            overall_ok = False
+            self.print_message(f"[ERRO] Erro durante o processo: {e}", "red")
+            self.registrar_atualizacao("ERRO", str(e))
+
+
+def main():
+    try:
+        load_dotenv(r'C:\CLB342609\acessos\acesso.txt')
+
+        host = os.getenv('HOST')
+        user = os.getenv('USER')
+        port = os.getenv('PORT')
+        password = os.getenv('PASSWORD')
+        database = os.getenv('DATABASE')
+
+        # ✅ TEMPORIZADOR DE 120 SEGUNDOS ANTES DE PROCESSAR
+        countdown(30, "Temporizador de segurança antes de iniciar o script")
+
+        sap_automation = SAPAutomation(host=host, user=user, port=port, password=password, database=database)
+        sap_automation.process_data()
+
+    except Exception as e:
+        print(f"{('[ERRO] Erro durante o processo:', 'red')} {e}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+#C:\MMGD\scripts\18_ApiLiberacao\GD2\06_historico_liberacao.py
+import warnings
+import os
+import time
+import win32com.client as w32
+import pandas as pd
+import numpy as np
+from sqlalchemy import create_engine, text
+from datetime import datetime
+from colorama import init
+
+warnings.filterwarnings("ignore")
+init(autoreset=True)
+
+
+class SAPAutomation:
+    def __init__(self, host, user, port, password, database):
+        self.hana_conn = create_engine(f'hana://{user}:{password}@{host}:{port}/{database}')
+
+    def log(self, msg):
+        print(f"\n{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - {msg}\n")
+
+    def call_procedures(self, procedures, retries=2, wait_seconds=5, stop_on_failure=True):
+        """
+        Executa uma lista de procedures no HANA, em sequência.
+
+        Args:
+            procedures (list[str]): lista de procedures (apenas nome, ex: 'CLB356379.SP_XYZ')
+            retries (int): quantas tentativas em caso de falha por procedure
+            wait_seconds (int): tempo de espera entre tentativas
+            stop_on_failure (bool): se True, para no primeiro erro; se False, tenta executar as demais
+
+        Returns:
+            bool: True se todas executaram com sucesso; False caso alguma falhe (ou várias, se stop_on_failure=False)
+        """
+        all_ok = True
+
+        for proc in procedures:
+            sql_call = f"CALL {proc}()"
+
+            ok = False
+            for attempt in range(1, retries + 1):
+                try:
+                    self.log(f"[INFO] Executando procedure (tentativa {attempt}/{retries}) -> {sql_call}")
+
+                    # begin() faz commit automático se executar sem erro
+                    with self.hana_conn.begin() as conn:
+                        conn.execute(text(sql_call))
+
+                    self.log(f"[SUCESSO] Procedure executada com sucesso: {proc}")
+                    ok = True
+                    break
+
+                except Exception as e:
+                    self.log(f"[ERRO] Falha ao executar {proc}: {e}")
+
+                    import traceback
+                    self.log(f"[TRACEBACK]\n{traceback.format_exc()}")
+
+                    if attempt < retries:
+                        self.log(f"[INFO] Aguardando {wait_seconds}s para tentar novamente...")
+                        time.sleep(wait_seconds)
+
+            if not ok:
+                all_ok = False
+                self.log(f"[ERRO] Procedure falhou após {retries} tentativas: {proc}")
+
+                if stop_on_failure:
+                    self.log("[INFO] stop_on_failure=True -> interrompendo execução das próximas procedures.")
+                    return False
+                else:
+                    self.log("[INFO] stop_on_failure=False -> continuando para a próxima procedure...")
+
+        return all_ok
+
+
+def main():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(r"C:\CLB342609\acessos\acesso.txt")
+
+        host = os.getenv("HOST")
+        user = os.getenv("USER")
+        port = os.getenv("PORT")
+        password = os.getenv("PASSWORD")
+        database = os.getenv("DATABASE")
+
+        if not all([host, user, port, password, database]):
+            print("\n[ERRO] Falta alguma variável de ambiente (HOST/USER/PORT/PASSWORD/DATABASE)\n")
+            return
+
+        sap_automation = SAPAutomation(host=host, user=user, port=port, password=password, database=database)
+
+        # ✅ Lista de procedures na ordem solicitada
+        procedures_to_run = [
+            "CLB356379.SP_MMGD_08_HIST_GD2_LIBERACAO"
+        ]
+
+        # ✅ Executa todas as procedures (com retry)
+        ok = sap_automation.call_procedures(
+            procedures=procedures_to_run,
+            retries=2,
+            wait_seconds=5,
+            stop_on_failure=True  # se quiser continuar mesmo com erro, troque para False
+        )
+
+        if ok:
+            print("\n[SUCESSO] Processo finalizado!\n")
+        else:
+            print("\n[ERRO] Processo finalizado com falha em uma ou mais procedures.\n")
+
+    except Exception as e:
+        print(f"\n[ERRO] Erro durante o processo: {e}\n")
+        import traceback
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
